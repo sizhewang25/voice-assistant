@@ -362,7 +362,7 @@ export function createBrainServer({
         res.once('close', onClose);
         try {
           const audioBuffer = await readBinaryBody(req, effectiveLimits.maxAudioBytes);
-          if (controller.signal.aborted || req.destroyed || res.destroyed) {
+          if (controller.signal.aborted || res.destroyed || res.writableEnded) {
             return;
           }
           const result = await sttProvider.transcribe({
