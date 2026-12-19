@@ -257,6 +257,74 @@ class BrainTurnEvent {
       data['text'] is String ? data['text'] as String : null;
 }
 
+/// Result returned from `POST /v1/stt/transcriptions`.
+@immutable
+class SttTranscriptionResult {
+  const SttTranscriptionResult({
+    required this.text,
+    this.language,
+    this.durationMs,
+  });
+
+  factory SttTranscriptionResult.fromJson(Map<String, dynamic> json) {
+    final Object? text = json['text'];
+    if (text is! String) {
+      throw const FormatException('STT response missing text.');
+    }
+    final Object? language = json['language'];
+    final Object? durationMs = json['duration_ms'];
+    return SttTranscriptionResult(
+      text: text,
+      language: language is String ? language : null,
+      durationMs: durationMs is int ? durationMs : null,
+    );
+  }
+
+  final String text;
+  final String? language;
+  final int? durationMs;
+}
+
+/// Cooperative cancellation token for in-flight STT audio uploads.
+class SttCancelToken {
+  bool _cancelled = false;
+  VoidCallback? _onCancel;
+
+  bool get isCancelled => _cancelled;
+
+  void attach(VoidCallback onCancel) {
+    if (_cancelled) {
+      onCancel();
+      return;
+    }
+    _onCancel = onCancel;
+  }
+
+  void detach() {
+    _onCancel = null;
+  }
+
+  void cancel() {
+    if (_cancelled) {
+      return;
+    }
+    _cancelled = true;
+    final VoidCallback? callback = _onCancel;
+    _onCancel = null;
+    callback?.call();
+  }
+}
+
+/// Optional speech-to-text upload capability exposed by the brain server.
+abstract class SttTransport {
+  Future<SttTranscriptionResult> transcribeAudio({
+    required Uint8List audioBytes,
+    String contentType = 'audio/wav',
+    String? language,
+    SttCancelToken? cancelToken,
+  });
+}
+
 /// Abstract transport interface enabling local `HttpServer` and injected tests.
 abstract class ChatTransport {
   Future<BrainSession> createSession();
@@ -290,7 +358,7 @@ abstract class ChatTransport {
 ///
 /// Connects only to the brain server (default `http://127.0.0.1:8080`), never
 /// directly to Ollama or any model provider, and sends no provider credentials.
-class HttpChatTransport implements ChatTransport {
+class HttpChatTransport implements ChatTransport, SttTransport {
   HttpChatTransport({
     Uri? baseUrl,
     this.requestTimeout = const Duration(seconds: 15),
@@ -684,6 +752,116 @@ class HttpChatTransport implements ChatTransport {
           retryable: false,
         ),
       );
+    }
+  }
+
+  static const int maxAudioUploadBytes = 5 * 1024 * 1024;
+
+  @override
+  Future<SttTranscriptionResult> transcribeAudio({
+    required Uint8List audioBytes,
+    String contentType = 'audio/wav',
+    String? language,
+    SttCancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled == true) {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'turn_cancelled',
+          message: 'Audio upload was cancelled.',
+          retryable: false,
+        ),
+      );
+    }
+    if (audioBytes.isEmpty) {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'empty_audio',
+          message: 'No audio was captured to transcribe.',
+          retryable: false,
+        ),
+      );
+    }
+    if (audioBytes.length > maxAudioUploadBytes) {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'payload_too_large',
+          message: 'Audio recording exceeds the maximum upload size.',
+          retryable: false,
+        ),
+      );
+    }
+    Uri uri = _endpoint('/v1/stt/transcriptions');
+    if (language != null && language.trim().isNotEmpty) {
+      uri = uri.replace(
+        queryParameters: <String, String>{'language': language.trim()},
+      );
+    }
+    HttpClientRequest? activeRequest;
+    try {
+      final HttpClientRequest request = await _httpClient
+          .postUrl(uri)
+          .timeout(const Duration(seconds: 25));
+      activeRequest = request;
+      cancelToken?.attach(() {
+        request.abort();
+      });
+      if (cancelToken?.isCancelled == true) {
+        request.abort();
+        throw const BrainTransportException(
+          ChatError(
+            code: 'turn_cancelled',
+            message: 'Audio upload was cancelled.',
+            retryable: false,
+          ),
+        );
+      }
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      request.headers.set(
+        HttpHeaders.contentLengthHeader,
+        audioBytes.length.toString(),
+      );
+      request.add(audioBytes);
+      final HttpClientResponse response = await request.close().timeout(
+        const Duration(seconds: 25),
+      );
+      final String bodyText = await _readBoundedBody(response);
+      if (response.statusCode != 200) {
+        throw _buildHttpException(response.statusCode, bodyText);
+      }
+      final Object? decoded = jsonDecode(bodyText);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Expected JSON object from STT endpoint.');
+      }
+      final SttTranscriptionResult result = _parseOrThrow(
+        () => SttTranscriptionResult.fromJson(decoded),
+      );
+      return result;
+    } on FormatException {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'invalid_response',
+          message: 'STT endpoint returned an unexpected response.',
+          retryable: false,
+        ),
+      );
+    } catch (error) {
+      if (cancelToken?.isCancelled == true) {
+        throw const BrainTransportException(
+          ChatError(
+            code: 'turn_cancelled',
+            message: 'Audio upload was cancelled.',
+            retryable: false,
+          ),
+        );
+      }
+      throw _mapTransportError(error);
+    } finally {
+      cancelToken?.detach();
+      activeRequest = null;
+      assert(activeRequest == null);
     }
   }
 

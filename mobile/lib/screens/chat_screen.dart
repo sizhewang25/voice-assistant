@@ -2,26 +2,45 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/chat_controller.dart';
 import '../models/chat_models.dart';
+import '../transport/audio_capture_service.dart';
+import '../transport/chat_transport.dart';
 
 /// Shared minimal chat screen for offline and local loopback brain modes.
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, this.controller});
+  const ChatScreen({
+    super.key,
+    this.controller,
+    this.audioCaptureService,
+    this.sttTransport,
+  });
 
   final ChatController? controller;
+  final AudioCaptureService? audioCaptureService;
+  final SttTransport? sttTransport;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
+enum _VoiceInputStage { idle, recording, transcribing }
+
 class _ChatScreenState extends State<ChatScreen> {
   late ChatController _controller;
   late bool _ownsController;
+  late AudioCaptureService _audioCapture;
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  _VoiceInputStage _voiceStage = _VoiceInputStage.idle;
+  bool _voiceStartInFlight = false;
+  SttCancelToken? _activeSttCancelToken;
+  String? _voiceStatus;
+  String? _voiceError;
 
   @override
   void initState() {
     super.initState();
+    _audioCapture =
+        widget.audioCaptureService ?? MethodChannelAudioCaptureService();
     _attachController(widget.controller);
   }
 
@@ -31,6 +50,10 @@ class _ChatScreenState extends State<ChatScreen> {
     if (oldWidget.controller != widget.controller) {
       _detachController();
       _attachController(widget.controller);
+    }
+    if (oldWidget.audioCaptureService != widget.audioCaptureService) {
+      _audioCapture =
+          widget.audioCaptureService ?? MethodChannelAudioCaptureService();
     }
   }
 
@@ -71,6 +94,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final bool accepted = _controller.submit(_textController.text);
     if (accepted) {
       _textController.clear();
+      setState(() {
+        _voiceStatus = null;
+        _voiceError = null;
+      });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_scrollController.hasClients) {
           return;
@@ -80,8 +107,151 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _handleVoiceButton() async {
+    if (_voiceStage == _VoiceInputStage.transcribing || _voiceStartInFlight) {
+      return;
+    }
+    if (_voiceStage == _VoiceInputStage.recording) {
+      await _stopAndTranscribe();
+      return;
+    }
+    final SttTransport? stt = widget.sttTransport ?? _controller.sttTransport;
+    if (stt == null) {
+      setState(() {
+        _voiceError = 'STT transport is not configured in offline mode.';
+        _voiceStatus = null;
+      });
+      return;
+    }
+    _voiceStartInFlight = true;
+    setState(() {
+      _voiceError = null;
+      _voiceStatus = 'Recording... tap Stop to transcribe.';
+      _voiceStage = _VoiceInputStage.recording;
+    });
+    try {
+      await _audioCapture.startRecording();
+      if (!mounted) {
+        // Widget disposed while startRecording/permission prompt was pending.
+        await _audioCapture.cancelRecording();
+        return;
+      }
+    } on AudioCaptureException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = null;
+        _voiceError = '${error.message} (${error.code})';
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = null;
+        _voiceError = 'Unable to start microphone recording.';
+      });
+    } finally {
+      _voiceStartInFlight = false;
+    }
+  }
+
+  Future<void> _stopAndTranscribe() async {
+    final SttTransport? stt = widget.sttTransport ?? _controller.sttTransport;
+    final SttCancelToken cancelToken = SttCancelToken();
+    _activeSttCancelToken = cancelToken;
+    setState(() {
+      _voiceStage = _VoiceInputStage.transcribing;
+      _voiceStatus = 'Transcribing audio...';
+      _voiceError = null;
+    });
+    try {
+      final audioBytes = await _audioCapture.stopRecording();
+      if (!mounted || cancelToken.isCancelled) {
+        return;
+      }
+      if (stt == null) {
+        throw const BrainTransportException(
+          ChatError(
+            code: 'stt_not_configured',
+            message: 'STT transport is not configured.',
+            retryable: false,
+          ),
+        );
+      }
+      final SttTranscriptionResult result = await stt.transcribeAudio(
+        audioBytes: audioBytes,
+        cancelToken: cancelToken,
+      );
+      if (!mounted || cancelToken.isCancelled) {
+        return;
+      }
+      final String transcript = result.text.trim();
+      if (transcript.isEmpty) {
+        setState(() {
+          _voiceStage = _VoiceInputStage.idle;
+          _voiceStatus = null;
+          _voiceError = 'No speech detected in recording.';
+        });
+        return;
+      }
+      final String existing = _textController.text.trim();
+      final String merged = existing.isEmpty
+          ? transcript
+          : '$existing $transcript';
+      _textController.value = TextEditingValue(
+        text: merged,
+        selection: TextSelection.collapsed(offset: merged.length),
+      );
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = 'Transcript ready — edit if needed, then tap Send.';
+        _voiceError = null;
+      });
+    } on AudioCaptureException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = null;
+        _voiceError = '${error.message} (${error.code})';
+      });
+    } on BrainTransportException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = null;
+        _voiceError = '${error.error.message} (${error.error.code})';
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _voiceStage = _VoiceInputStage.idle;
+        _voiceStatus = null;
+        _voiceError = 'Transcription failed unexpectedly.';
+      });
+    } finally {
+      if (identical(_activeSttCancelToken, cancelToken)) {
+        _activeSttCancelToken = null;
+      }
+    }
+  }
+
   @override
   void dispose() {
+    _activeSttCancelToken?.cancel();
+    _activeSttCancelToken = null;
+    if (_voiceStage == _VoiceInputStage.recording) {
+      _audioCapture.cancelRecording();
+    }
     _detachController();
     _textController.dispose();
     _scrollController.dispose();
@@ -143,9 +313,13 @@ class _ChatScreenState extends State<ChatScreen> {
             isSending: state.isSending,
             isCancelling: state.isCancelling,
             maxInputLength: _controller.config.maxInputLength,
+            voiceStage: _voiceStage,
+            voiceStatus: _voiceStatus,
+            voiceError: _voiceError,
             onChanged: _handleInputChanged,
             onSend: _handleSend,
             onCancel: _controller.cancelActiveTurn,
+            onVoiceToggle: _handleVoiceButton,
           ),
         ],
       ),
@@ -522,9 +696,13 @@ class _Composer extends StatelessWidget {
     required this.isSending,
     required this.isCancelling,
     required this.maxInputLength,
+    required this.voiceStage,
+    required this.voiceStatus,
+    required this.voiceError,
     required this.onChanged,
     required this.onSend,
     required this.onCancel,
+    required this.onVoiceToggle,
   });
 
   final TextEditingController textController;
@@ -532,14 +710,20 @@ class _Composer extends StatelessWidget {
   final bool isSending;
   final bool isCancelling;
   final int maxInputLength;
+  final _VoiceInputStage voiceStage;
+  final String? voiceStatus;
+  final String? voiceError;
   final ValueChanged<String> onChanged;
   final VoidCallback onSend;
   final VoidCallback onCancel;
+  final VoidCallback onVoiceToggle;
 
   @override
   Widget build(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
     final int currentLength = textController.text.length;
+    final bool isRecording = voiceStage == _VoiceInputStage.recording;
+    final bool isTranscribing = voiceStage == _VoiceInputStage.transcribing;
 
     return SafeArea(
       top: false,
@@ -553,6 +737,25 @@ class _Composer extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
+            if (voiceStatus != null) ...<Widget>[
+              Text(
+                voiceStatus!,
+                key: const Key('voice_status_text'),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: isRecording ? colorScheme.error : colorScheme.primary,
+                ),
+              ),
+              const SizedBox(height: 6),
+            ],
+            if (voiceError != null) ...<Widget>[
+              Text(
+                voiceError!,
+                key: const Key('voice_error_text'),
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colorScheme.error),
+              ),
+              const SizedBox(height: 6),
+            ],
             TextField(
               key: const Key('message_input'),
               controller: textController,
@@ -574,6 +777,24 @@ class _Composer extends StatelessWidget {
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: <Widget>[
+                OutlinedButton.icon(
+                  key: const Key('voice_record_button'),
+                  onPressed: (isSending || isTranscribing)
+                      ? null
+                      : onVoiceToggle,
+                  icon: Icon(
+                    isRecording ? Icons.stop_circle_outlined : Icons.mic_none,
+                    size: 18,
+                  ),
+                  label: Text(
+                    isRecording
+                        ? 'Stop'
+                        : isTranscribing
+                        ? 'Transcribing...'
+                        : 'Mic',
+                  ),
+                ),
+                const SizedBox(width: 8),
                 OutlinedButton(
                   key: const Key('cancel_button'),
                   onPressed: (isSending && !isCancelling) ? onCancel : null,
@@ -582,7 +803,9 @@ class _Composer extends StatelessWidget {
                 const SizedBox(width: 8),
                 FilledButton(
                   key: const Key('send_button'),
-                  onPressed: isSending ? null : onSend,
+                  onPressed: (isSending || isRecording || isTranscribing)
+                      ? null
+                      : onSend,
                   child: Text(isSending ? 'Pending...' : 'Send'),
                 ),
               ],
