@@ -697,7 +697,15 @@ test('bounds enforce maxAssistantChars, maxSessions, and maxEarlyNotificationsPe
     assert.equal(res.status, 'error');
     assert.equal(res.outcome, 'output_limit_exceeded');
     assert.equal(res.assistant_text, '12345');
+    assert.equal(res.cancellation_unknown, true);
     assert.equal(events.find((e) => e.type === 'turn.error').data.partial_length, 5);
+    // Interrupt ACK alone does not unlock native occupancy until turn/completed arrives.
+    assert.equal(bridge.getSession('s_cap').active_turn_id, 't_cap');
+    assert.equal(bridge.getSession('s_cap').thread_uncertain, true);
+    await assert.rejects(
+      () => bridge.submitTurn({ sessionId: 's_cap', turnId: 't_cap_next', text: 'next' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
     bridge.dispose();
   }
 
@@ -851,4 +859,487 @@ test('duplicate RPC responses do not launch or complete twice while repeated equ
   );
 
   bridge.dispose();
+});
+
+test('concurrent startSession and resumeSession reserve session IDs, native IDs, and capacity', async () => {
+  // Same session concurrent startSession coalesces to one thread/start and preserves active turns.
+  {
+    const heldStarts = [];
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { maxSessions: 1 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          heldStarts.push({ frame, ctx });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_keep', 'inProgress') } });
+        }
+      },
+    });
+
+    const p1 = bridge.startSession({ sessionId: 'same' });
+    const p2 = bridge.startSession({ sessionId: 'same' });
+    assert.equal(heldStarts.length, 1);
+
+    heldStarts[0].ctx.send({ id: heldStarts[0].frame.id, result: makeThreadResponse('thr_same_0') });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1, { session_id: 'same', thread_id: 'thr_same_0', duplicate: false });
+    assert.deepEqual(r2, { session_id: 'same', thread_id: 'thr_same_0', duplicate: true });
+
+    await bridge.submitTurn({ sessionId: 'same', turnId: 't_keep', text: 'hello' });
+    const r3 = await bridge.startSession({ sessionId: 'same' });
+    assert.deepEqual(r3, { session_id: 'same', thread_id: 'thr_same_0', duplicate: true });
+    assert.equal(bridge.getSession('same').thread_id, 'thr_same_0');
+    assert.equal(bridge.getSession('same').active_turn_id, 't_keep');
+    assert.equal(mock.written.filter((f) => f.method === 'thread/start').length, 1);
+    bridge.dispose();
+  }
+
+  // Same session concurrent resumeSession coalesces; conflicting start/resume or same native ID under different session rejects.
+  {
+    const held = [];
+    const { bridge } = await setupReadyBridge({
+      limits: { maxSessions: 3 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start' || frame.method === 'thread/resume') {
+          held.push({ frame, ctx });
+        }
+      },
+    });
+
+    const pRes1 = bridge.resumeSession({ sessionId: 'res_same', threadId: 'thr_r0' });
+    const pRes2 = bridge.resumeSession({ sessionId: 'res_same', threadId: 'thr_r0' });
+    assert.equal(held.filter((h) => h.frame.method === 'thread/resume').length, 1);
+
+    await assert.rejects(
+      () => bridge.startSession({ sessionId: 'res_same' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    await assert.rejects(
+      () => bridge.resumeSession({ sessionId: 'res_same', threadId: 'thr_other' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    await assert.rejects(
+      () => bridge.resumeSession({ sessionId: 'res_conflict', threadId: 'thr_r0' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+
+    const pStartMix = bridge.startSession({ sessionId: 's_mix' });
+    await assert.rejects(
+      () => bridge.resumeSession({ sessionId: 's_mix', threadId: 'thr_mix' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+
+    held[0].ctx.send({ id: held[0].frame.id, result: makeThreadResponse('thr_r0') });
+    held[1].ctx.send({ id: held[1].frame.id, result: makeThreadResponse('thr_mix_ok') });
+    const [res1, res2, mix] = await Promise.all([pRes1, pRes2, pStartMix]);
+    assert.deepEqual(res1, { session_id: 'res_same', thread_id: 'thr_r0', duplicate: false });
+    assert.deepEqual(res2, { session_id: 'res_same', thread_id: 'thr_r0', duplicate: true });
+    assert.deepEqual(mix, { session_id: 's_mix', thread_id: 'thr_mix_ok', duplicate: false });
+    bridge.dispose();
+  }
+
+  // Distinct sessions with maxSessions: 1 cannot overflow while first startSession is in flight.
+  {
+    const heldStarts = [];
+    const { bridge } = await setupReadyBridge({
+      limits: { maxSessions: 1 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          heldStarts.push({ frame, ctx });
+        }
+      },
+    });
+
+    const p1 = bridge.startSession({ sessionId: 'cap_1' });
+    await assert.rejects(
+      () => bridge.startSession({ sessionId: 'cap_2' }),
+      (err) => err.code === 'rate_limited' && err.statusCode === 503,
+    );
+    assert.equal(heldStarts.length, 1);
+
+    heldStarts[0].ctx.send({ id: heldStarts[0].frame.id, result: makeThreadResponse('thr_cap_1') });
+    const r1 = await p1;
+    assert.equal(r1.session_id, 'cap_1');
+    assert.throws(
+      () => bridge.getSession('cap_2'),
+      (err) => err.code === 'session_not_found',
+    );
+    bridge.dispose();
+  }
+
+  // Returned native ID ownership collisions are rejected atomically even across start/resume races.
+  {
+    const held = [];
+    const { bridge } = await setupReadyBridge({
+      limits: { maxSessions: 4 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start' || frame.method === 'thread/resume') {
+          held.push({ frame, ctx });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_owner', 'inProgress') } });
+        }
+      },
+    });
+
+    const pA = bridge.startSession({ sessionId: 's_a' });
+    const pB = bridge.startSession({ sessionId: 's_b' });
+    held[0].ctx.send({ id: held[0].frame.id, result: makeThreadResponse('thr_dup_native') });
+    await pA;
+    await bridge.submitTurn({ sessionId: 's_a', turnId: 't_owner', text: 'active' });
+
+    held[1].ctx.send({ id: held[1].frame.id, result: makeThreadResponse('thr_dup_native') });
+    await assert.rejects(
+      () => pB,
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    assert.equal(bridge.getSession('s_a').thread_id, 'thr_dup_native');
+    assert.equal(bridge.getSession('s_a').active_turn_id, 't_owner');
+    assert.throws(
+      () => bridge.getSession('s_b'),
+      (err) => err.code === 'session_not_found',
+    );
+
+    // In-flight resume reserves requested native ID against a concurrent startSession returning it.
+    const pStartC = bridge.startSession({ sessionId: 's_c' });
+    const pResumeD = bridge.resumeSession({ sessionId: 's_d', threadId: 'thr_res_owned' });
+    held[2].ctx.send({ id: held[2].frame.id, result: makeThreadResponse('thr_res_owned') });
+    await assert.rejects(
+      () => pStartC,
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    held[3].ctx.send({ id: held[3].frame.id, result: makeThreadResponse('thr_res_owned') });
+    const resD = await pResumeD;
+    assert.deepEqual(resD, { session_id: 's_d', thread_id: 'thr_res_owned', duplicate: false });
+
+    // Resume returning a different native ID already owned by s_d rejects without overwriting s_d.
+    const pResumeE = bridge.resumeSession({ sessionId: 's_e', threadId: 'thr_req_e' });
+    held[4].ctx.send({ id: held[4].frame.id, result: makeThreadResponse('thr_res_owned') });
+    await assert.rejects(
+      () => pResumeE,
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    assert.equal(bridge.getSession('s_d').thread_id, 'thr_res_owned');
+    bridge.dispose();
+  }
+});
+
+test('session reservations release on RPC error, timeout, and teardown without late re-registration', async () => {
+  // Error and timeout release session ID, native resume ID, and capacity slot.
+  {
+    let attempt = 0;
+    const { bridge } = await setupReadyBridge({
+      limits: { maxSessions: 1, requestTimeoutMs: 40 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          attempt += 1;
+          if (attempt === 1) {
+            ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+          } else {
+            ctx.send({ id: frame.id, result: makeThreadResponse('thr_after_fail') });
+          }
+        } else if (frame.method === 'thread/resume') {
+          attempt += 1;
+          if (attempt === 2) {
+            // Intentionally drop response to trigger timeout.
+            return;
+          }
+          ctx.send({ id: frame.id, result: makeThreadResponse(frame.params.threadId) });
+        }
+      },
+    });
+
+    await assert.rejects(
+      () => bridge.startSession({ sessionId: 's_retry' }),
+      (err) => err.code === 'provider_unavailable',
+    );
+    await assert.rejects(
+      () => withDeadlineWait(bridge.resumeSession({ sessionId: 's_retry', threadId: 'thr_to' }), 1000),
+      (err) => err.timedOut === true,
+    );
+    const ok = await bridge.resumeSession({ sessionId: 's_retry', threadId: 'thr_to' });
+    assert.deepEqual(ok, { session_id: 's_retry', thread_id: 'thr_to', duplicate: false });
+    bridge.dispose();
+  }
+
+  // Teardown clears reservations and blocks late responses from re-registering.
+  {
+    let heldFrame = null;
+    const { bridge, mock } = await setupReadyBridge({
+      onWrite(frame) {
+        if (frame.method === 'thread/start') {
+          heldFrame = frame;
+        }
+      },
+    });
+
+    const p1 = bridge.startSession({ sessionId: 's_late' });
+    const p2 = bridge.startSession({ sessionId: 's_late' });
+    bridge.dispose();
+
+    await Promise.all([
+      assert.rejects(() => p1, (err) => err.code === 'provider_unavailable'),
+      assert.rejects(() => p2, (err) => err.code === 'provider_unavailable'),
+    ]);
+    mock.send({ id: heldFrame.id, result: makeThreadResponse('thr_late') });
+    assert.throws(
+      () => bridge.getSession('s_late'),
+      (err) => err.code === 'session_not_found',
+    );
+  }
+});
+
+test('output limit locks native thread until validated native terminal without duplicate local terminals or delta growth', async () => {
+  // Case 1: Interrupt ACK alone does not unlock; late deltas/invalid status do not alter output or unlock;
+  // validated interrupted terminal unlocks cleanly without duplicate local terminal.
+  {
+    let turnNum = 0;
+    const { bridge, mock, events } = await setupReadyBridge({
+      limits: { maxAssistantChars: 2, interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_ol_1') });
+        } else if (frame.method === 'turn/start') {
+          turnNum += 1;
+          ctx.send({ id: frame.id, result: { turn: makeTurn(`nat_ol_${turnNum}`, 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_ol_1' });
+    const subA = await bridge.submitTurn({ sessionId: 's_ol_1', turnId: 'a', text: 'one' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_1', turnId: 'nat_ol_1', itemId: 'i1', delta: 'long' },
+    });
+    const resA = await subA.completion;
+    assert.equal(resA.status, 'error');
+    assert.equal(resA.outcome, 'output_limit_exceeded');
+    assert.equal(resA.assistant_text, 'lo');
+    assert.equal(resA.cancellation_unknown, true);
+    assert.equal(bridge.getSession('s_ol_1').active_turn_id, 'a');
+    assert.equal(bridge.getSession('s_ol_1').thread_uncertain, true);
+
+    // Next turn cannot dispatch before confirmed native termination, even after interrupt ACK.
+    await assert.rejects(
+      () => bridge.submitTurn({ sessionId: 's_ol_1', turnId: 'b', text: 'two' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 1);
+    assert.equal(mock.written.filter((f) => f.method === 'turn/interrupt').length, 1);
+
+    // Late deltas and non-terminal completion must not grow output or unlock.
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_1', turnId: 'nat_ol_1', itemId: 'i1', delta: 'EXTRA' },
+    });
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_ol_1', turn: makeTurn('nat_ol_1', 'inProgress') },
+    });
+    assert.equal(bridge.getTurn('s_ol_1', 'a').assistant_text, 'lo');
+    assert.equal(events.filter((e) => e.type === 'message.delta').length, 1);
+    assert.equal(bridge.getSession('s_ol_1').active_turn_id, 'a');
+    assert.equal(bridge.getSession('s_ol_1').thread_uncertain, true);
+
+    // Authoritative interrupted terminal reconciles and unlocks without duplicate local terminal.
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_ol_1', turn: makeTurn('nat_ol_1', 'interrupted') },
+    });
+    // Duplicate completion after unlock is suppressed.
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_ol_1', turn: makeTurn('nat_ol_1', 'interrupted') },
+    });
+
+    assert.equal(bridge.getSession('s_ol_1').active_turn_id, null);
+    assert.equal(bridge.getSession('s_ol_1').thread_uncertain, false);
+    assert.equal(bridge.getTurn('s_ol_1', 'a').assistant_text, 'lo');
+    assert.equal(events.filter((e) => e.type === 'turn.error').length, 1);
+    assert.equal(events.filter((e) => e.type === 'turn.cancelled').length, 0);
+    assert.equal(events.filter((e) => e.type === 'turn.completed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'codex.turn_reconciled').length, 1);
+
+    const cancelInfo = await bridge.interruptTurn({ sessionId: 's_ol_1', turnId: 'a' });
+    assert.equal(cancelInfo.uncertain, false);
+    assert.equal(cancelInfo.cancellation_unknown, false);
+    assert.equal(cancelInfo.native_status, 'interrupted');
+    assert.equal(cancelInfo.cancelled, true);
+
+    const subB = await bridge.submitTurn({ sessionId: 's_ol_1', turnId: 'b', text: 'two' });
+    assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 2);
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_1', turnId: 'nat_ol_2', itemId: 'i2', delta: 'ok' },
+    });
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_ol_1', turn: makeTurn('nat_ol_2', 'completed') },
+    });
+    const resB = await subB.completion;
+    assert.equal(resB.status, 'completed');
+    assert.equal(resB.assistant_text, 'ok');
+    bridge.dispose();
+  }
+
+  // Case 2: Validated completed and failed native terminals also reconcile and unlock.
+  for (const terminalStatus of ['completed', 'failed']) {
+    let turnNum = 0;
+    const { bridge, mock, events } = await setupReadyBridge({
+      limits: { maxAssistantChars: 3, interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse(`thr_ol_${terminalStatus}`) });
+        } else if (frame.method === 'turn/start') {
+          turnNum += 1;
+          ctx.send({ id: frame.id, result: { turn: makeTurn(`nat_${terminalStatus}_${turnNum}`, 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_ol_term' });
+    const subA = await bridge.submitTurn({ sessionId: 's_ol_term', turnId: 'a', text: 'one' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: `thr_ol_${terminalStatus}`, turnId: `nat_${terminalStatus}_1`, itemId: 'i1', delta: 'abcdef' },
+    });
+    const resA = await subA.completion;
+    assert.equal(resA.status, 'error');
+    assert.equal(resA.outcome, 'output_limit_exceeded');
+    assert.equal(resA.assistant_text, 'abc');
+    assert.equal(bridge.getSession('s_ol_term').thread_uncertain, true);
+
+    mock.send({
+      method: 'turn/completed',
+      params: {
+        threadId: `thr_ol_${terminalStatus}`,
+        turn: makeTurn(`nat_${terminalStatus}_1`, terminalStatus, terminalStatus === 'failed' ? { codexErrorInfo: 'internalServerError' } : null),
+      },
+    });
+    assert.equal(bridge.getSession('s_ol_term').active_turn_id, null);
+    assert.equal(bridge.getSession('s_ol_term').thread_uncertain, false);
+    assert.equal(events.filter((e) => e.type === 'turn.error').length, 1);
+    assert.equal(events.filter((e) => e.type === 'turn.completed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'codex.turn_reconciled').length, 1);
+
+    await bridge.submitTurn({ sessionId: 's_ol_term', turnId: 'b', text: 'two' });
+    assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 2);
+    bridge.dispose();
+  }
+
+  // Case 3: Failed interrupt RPC retains uncertain lock and surfaces codex.interrupt_unconfirmed.
+  {
+    const { bridge, mock, events } = await setupReadyBridge({
+      limits: { maxAssistantChars: 2, interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_ol_fail') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_ol_fail', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'cannot interrupt' } });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_ol_fail' });
+    const subA = await bridge.submitTurn({ sessionId: 's_ol_fail', turnId: 'a_fail', text: 'one' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_fail', turnId: 'nat_ol_fail', itemId: 'i1', delta: 'long' },
+    });
+    await subA.completion;
+    const cancelRes = await bridge.interruptTurn({ sessionId: 's_ol_fail', turnId: 'a_fail' });
+    assert.equal(cancelRes.status, 'unknown');
+    assert.equal(cancelRes.uncertain, true);
+    assert.equal(cancelRes.cancellation_unknown, true);
+    assert.equal(cancelRes.acked, false);
+    assert.equal(bridge.getSession('s_ol_fail').active_turn_id, 'a_fail');
+    assert.equal(bridge.getSession('s_ol_fail').thread_uncertain, true);
+    const unconfirmed = events.find((e) => e.type === 'codex.interrupt_unconfirmed');
+    assert.ok(unconfirmed);
+    assert.equal(unconfirmed.data.reason, 'interrupt_failed');
+    await assert.rejects(
+      () => bridge.submitTurn({ sessionId: 's_ol_fail', turnId: 'b_fail', text: 'two' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 1);
+    bridge.dispose();
+  }
+
+  // Case 4: Interrupt ACK timeout (no native terminal) retains uncertain lock and surfaces timeout.
+  {
+    const { bridge, mock, events } = await setupReadyBridge({
+      limits: { maxAssistantChars: 2, interruptTimeoutMs: 40 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_ol_to') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_ol_to', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_ol_to' });
+    const subA = await bridge.submitTurn({ sessionId: 's_ol_to', turnId: 'a_to', text: 'one' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_to', turnId: 'nat_ol_to', itemId: 'i1', delta: 'long' },
+    });
+    await subA.completion;
+    const cancelRes = await withDeadlineWait(
+      bridge.interruptTurn({ sessionId: 's_ol_to', turnId: 'a_to' }),
+      1000,
+    );
+    assert.equal(cancelRes.status, 'unknown');
+    assert.equal(cancelRes.uncertain, true);
+    assert.equal(cancelRes.cancellation_unknown, true);
+    assert.equal(cancelRes.acked, true);
+    assert.equal(bridge.getSession('s_ol_to').active_turn_id, 'a_to');
+    assert.equal(bridge.getSession('s_ol_to').thread_uncertain, true);
+    const unconfirmed = events.find((e) => e.type === 'codex.interrupt_unconfirmed');
+    assert.ok(unconfirmed);
+    assert.equal(unconfirmed.data.reason, 'terminal_timeout');
+    await assert.rejects(
+      () => bridge.submitTurn({ sessionId: 's_ol_to', turnId: 'b_to', text: 'two' }),
+      (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+    );
+    assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 1);
+    bridge.dispose();
+  }
+
+  // Case 5: Transport exit before native terminal retains uncertain lock.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { maxAssistantChars: 2, interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_ol_exit') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_ol_exit', 'inProgress') } });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_ol_exit' });
+    const subA = await bridge.submitTurn({ sessionId: 's_ol_exit', turnId: 'a_exit', text: 'one' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_ol_exit', turnId: 'nat_ol_exit', itemId: 'i1', delta: 'long' },
+    });
+    await subA.completion;
+    mock.transport.emit('exit', 1, null);
+    const cancelRes = await bridge.interruptTurn({ sessionId: 's_ol_exit', turnId: 'a_exit' });
+    assert.equal(cancelRes.status, 'unknown');
+    assert.equal(cancelRes.uncertain, true);
+    assert.equal(cancelRes.cancellation_unknown, true);
+    assert.equal(bridge.getSession('s_ol_exit').active_turn_id, 'a_exit');
+    assert.equal(bridge.getSession('s_ol_exit').thread_uncertain, true);
+  }
 });

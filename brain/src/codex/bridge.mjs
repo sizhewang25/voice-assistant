@@ -214,6 +214,8 @@ export function createCodexStdioBridge({
   const pendingRequests = new Map(); // id -> { method, timer, resolve, reject }
   const sessions = new Map(); // sessionId -> sessionRecord
   const threadToSession = new Map(); // threadId -> sessionId
+  const pendingSessionStarts = new Map(); // sessionId -> { sessionId, kind, requestedThreadId, promise }
+  const pendingThreadResumes = new Map(); // threadId -> reservationEntry
   const turnByNativeKey = new Map(); // `${threadId}\0${nativeTurnId}` -> turnRecord
   const earlyBuffers = new Map(); // threadId -> { items: [], bytes: 0 }
 
@@ -371,6 +373,7 @@ export function createCodexStdioBridge({
     reason = null,
     partialLength = null,
     cancellationUnknown = false,
+    preserveOccupancy = false,
   }) => {
     if (isTerminalStatus(turn.status) || turn.finalized) {
       return false;
@@ -381,7 +384,7 @@ export function createCodexStdioBridge({
     turn.outcome = outcome;
     turn.error = error ? Object.freeze({ ...error }) : null;
     turn.completedAtMs = clock();
-    if (status !== 'uncertain' && session.activeTurnId === turn.id) {
+    if (status !== 'uncertain' && !preserveOccupancy && session.activeTurnId === turn.id) {
       session.activeTurnId = null;
     }
     session.lastAccessAt = clock();
@@ -503,6 +506,56 @@ export function createCodexStdioBridge({
 
   const processTurnNotification = (session, turn, method, params) => {
     if (turn.finalized) {
+      if (turn.awaitingNativeTerminal) {
+        if (method !== 'turn/completed') {
+          // Locally finalized (e.g., output limit): never grow output, emit deltas,
+          // or alter reported result; only consume authoritative turn/completed.
+          return;
+        }
+        let validated;
+        try {
+          validated = validateTurnPayload(params.turn);
+        } catch {
+          emitRaw(session, turn.id, 'codex.protocol_error', {
+            code: 'invalid_turn_status',
+            message: 'Native turn completion payload was invalid; keeping thread locked.',
+          });
+          return;
+        }
+        if (
+          validated.turnId !== turn.nativeTurnId ||
+          (
+            validated.status !== 'completed' &&
+            validated.status !== 'interrupted' &&
+            validated.status !== 'failed'
+          )
+        ) {
+          emitRaw(session, turn.id, 'codex.protocol_error', {
+            code: 'invalid_turn_status',
+            message: 'Native turn completion had a non-terminal or mismatched status; keeping thread locked.',
+          });
+          return;
+        }
+        turn.awaitingNativeTerminal = false;
+        turn.nativeTerminalConfirmed = true;
+        turn.nativeTerminalStatus = validated.status;
+        if (session.activeTurnId === turn.id) {
+          session.activeTurnId = null;
+          session.threadUncertain = false;
+        }
+        session.lastAccessAt = clock();
+        emitRaw(session, turn.id, 'codex.turn_reconciled', {
+          native_status: validated.status,
+          outcome: turn.outcome,
+          thread_uncertain: session.threadUncertain,
+        });
+        if (turn.nativeTerminalDeferred) {
+          turn.nativeTerminalDeferred.resolve({
+            confirmed: true,
+            native_status: validated.status,
+          });
+        }
+      }
       // Suppress duplicate completions / late notifications for finalized turns.
       return;
     }
@@ -534,6 +587,12 @@ export function createCodexStdioBridge({
           turn.assistantText += slice;
           emitRaw(session, turn.id, 'message.delta', { text: slice });
         }
+        const needsNativeTermination = Boolean(turn.nativeTurnId);
+        if (needsNativeTermination) {
+          turn.awaitingNativeTerminal = true;
+          turn.nativeTerminalDeferred = createDeferred();
+          session.threadUncertain = true;
+        }
         finalizeTurn(session, turn, {
           status: 'error',
           outcome: 'output_limit_exceeded',
@@ -543,13 +602,11 @@ export function createCodexStdioBridge({
             retryable: false,
           },
           partialLength: turn.assistantText.length,
+          cancellationUnknown: needsNativeTermination,
+          preserveOccupancy: needsNativeTermination,
         });
-        if (turn.nativeTurnId && !closed) {
-          void sendRequest(
-            'turn/interrupt',
-            buildTurnInterruptParams(session.threadId, turn.nativeTurnId),
-            effectiveLimits.interruptTimeoutMs,
-          ).catch(() => {});
+        if (needsNativeTermination && !closed) {
+          startOutputLimitInterrupt(session, turn);
         }
         return;
       }
@@ -898,6 +955,8 @@ export function createCodexStdioBridge({
     }
 
     earlyBuffers.clear();
+    pendingSessionStarts.clear();
+    pendingThreadResumes.clear();
 
     const failErr = new BrainError('provider_unavailable', errMessage, 502, false);
     failErr.reason = reason;
@@ -912,6 +971,7 @@ export function createCodexStdioBridge({
     for (const session of sessions.values()) {
       for (const turn of session.turns.values()) {
         if (!turn.finalized) {
+          session.threadUncertain = true;
           finalizeTurn(session, turn, {
             status: 'uncertain',
             outcome: 'upstream_error',
@@ -923,6 +983,16 @@ export function createCodexStdioBridge({
             reason,
             cancellationUnknown: true,
           });
+        } else if (turn.awaitingNativeTerminal) {
+          session.threadUncertain = true;
+          turn.awaitingNativeTerminal = false;
+          if (turn.nativeTerminalDeferred) {
+            turn.nativeTerminalDeferred.resolve({
+              confirmed: false,
+              native_status: null,
+              reason,
+            });
+          }
         }
       }
     }
@@ -1024,7 +1094,7 @@ export function createCodexStdioBridge({
   };
 
   const evictIdleSessionIfFull = () => {
-    while (sessions.size >= effectiveLimits.maxSessions) {
+    while (sessions.size + pendingSessionStarts.size >= effectiveLimits.maxSessions) {
       let victimId = null;
       let victimAt = Infinity;
       for (const [id, candidate] of sessions.entries()) {
@@ -1061,7 +1131,7 @@ export function createCodexStdioBridge({
     while (session.turnOrder.length >= effectiveLimits.maxRetainedTurnsPerSession) {
       const idx = session.turnOrder.findIndex((id) => {
         const candidate = session.turns.get(id);
-        return candidate && isTerminalStatus(candidate.status);
+        return candidate && isTerminalStatus(candidate.status) && !candidate.awaitingNativeTerminal;
       });
       if (idx === -1) {
         break;
@@ -1075,7 +1145,60 @@ export function createCodexStdioBridge({
     }
   };
 
-  const registerSession = (sessionId, threadId) => {
+  const releaseSessionReservation = (entry) => {
+    if (pendingSessionStarts.get(entry.sessionId) === entry) {
+      pendingSessionStarts.delete(entry.sessionId);
+    }
+    if (
+      entry.requestedThreadId !== null &&
+      pendingThreadResumes.get(entry.requestedThreadId) === entry
+    ) {
+      pendingThreadResumes.delete(entry.requestedThreadId);
+    }
+  };
+
+  const registerSessionAtomic = (sessionId, threadId, reservationEntry) => {
+    if (closed) {
+      throw new BrainError(
+        'provider_unavailable',
+        'Codex transport is closed.',
+        502,
+        false,
+      );
+    }
+    if (sessions.has(sessionId)) {
+      throw new BrainError(
+        'turn_conflict',
+        'sessionId is already registered.',
+        409,
+        false,
+      );
+    }
+    if (threadToSession.has(threadId)) {
+      throw new BrainError(
+        'turn_conflict',
+        'Thread ID is already bound to another session.',
+        409,
+        false,
+      );
+    }
+    const reservedResumeOwner = pendingThreadResumes.get(threadId);
+    if (reservedResumeOwner && reservedResumeOwner !== reservationEntry) {
+      throw new BrainError(
+        'turn_conflict',
+        'Thread ID is already reserved by another in-flight resume.',
+        409,
+        false,
+      );
+    }
+    if (sessions.size >= effectiveLimits.maxSessions) {
+      throw new BrainError(
+        'rate_limited',
+        'Maximum session capacity reached.',
+        503,
+        true,
+      );
+    }
     const now = clock();
     const session = {
       id: sessionId,
@@ -1093,8 +1216,278 @@ export function createCodexStdioBridge({
     return session;
   };
 
+  const runReservedSessionOp = (sessionId, kind, requestedThreadId, method, params) => {
+    const deferred = createDeferred();
+    const entry = {
+      sessionId,
+      kind,
+      requestedThreadId,
+      promise: deferred.promise,
+    };
+    pendingSessionStarts.set(sessionId, entry);
+    if (requestedThreadId !== null) {
+      pendingThreadResumes.set(requestedThreadId, entry);
+    }
+
+    let requestPromise;
+    try {
+      requestPromise = sendRequest(method, params);
+    } catch (err) {
+      releaseSessionReservation(entry);
+      deferred.reject(err);
+      return deferred.promise;
+    }
+
+    requestPromise.then(
+      (result) => {
+        try {
+          if (closed) {
+            throw new BrainError(
+              'provider_unavailable',
+              'Codex transport is closed.',
+              502,
+              false,
+            );
+          }
+          const { threadId } = validateThreadResponse(result);
+          const session = registerSessionAtomic(sessionId, threadId, entry);
+          releaseSessionReservation(entry);
+          deferred.resolve(
+            Object.freeze({
+              session_id: session.id,
+              thread_id: session.threadId,
+              duplicate: false,
+            }),
+          );
+        } catch (err) {
+          releaseSessionReservation(entry);
+          deferred.reject(err);
+        }
+      },
+      (err) => {
+        releaseSessionReservation(entry);
+        deferred.reject(err);
+      },
+    );
+
+    return deferred.promise;
+  };
+
+  const startOutputLimitInterrupt = (session, turn) => {
+    if (!turn.nativeTurnId || closed || !turn.awaitingNativeTerminal) {
+      return;
+    }
+    if (turn.interruptPromise) {
+      return;
+    }
+    turn.cancelRequested = true;
+    const timeoutMs = effectiveLimits.interruptTimeoutMs;
+
+    turn.interruptPromise = (async () => {
+      let ackError = null;
+      const interruptReq = sendRequest(
+        'turn/interrupt',
+        buildTurnInterruptParams(session.threadId, turn.nativeTurnId),
+        timeoutMs,
+      ).then(
+        () => {
+          turn.interruptAcked = true;
+        },
+        (err) => {
+          ackError = err;
+        },
+      );
+
+      let timer = null;
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+
+      const raceResult = await Promise.race([
+        turn.nativeTerminalDeferred.promise.then((res) => ({ kind: 'native_terminal', res })),
+        interruptReq.then(() =>
+          ackError
+            ? { kind: 'ack_error', err: ackError }
+            : turn.nativeTerminalDeferred.promise.then((res) => ({ kind: 'native_terminal', res })),
+        ),
+        timeoutPromise.then(() => ({ kind: 'timeout' })),
+      ]);
+
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+
+      if (raceResult.kind === 'native_terminal') {
+        if (raceResult.res.confirmed) {
+          return Object.freeze({
+            session_id: session.id,
+            turn_id: turn.id,
+            native_turn_id: turn.nativeTurnId,
+            status: turn.status,
+            native_status: raceResult.res.native_status,
+            cancelled: raceResult.res.native_status === 'interrupted',
+            outcome: turn.outcome,
+            acked: turn.interruptAcked,
+            already_terminal: true,
+            uncertain: false,
+            cancellation_unknown: false,
+          });
+        }
+        return Object.freeze({
+          session_id: session.id,
+          turn_id: turn.id,
+          native_turn_id: turn.nativeTurnId,
+          status: 'unknown',
+          native_status: null,
+          cancelled: false,
+          outcome: turn.outcome,
+          acked: turn.interruptAcked,
+          already_terminal: true,
+          uncertain: true,
+          cancellation_unknown: true,
+          error: Object.freeze({
+            code: 'provider_unavailable',
+            message: 'Transport closed before native turn termination was confirmed.',
+            retryable: false,
+          }),
+        });
+      }
+
+      if (turn.nativeTerminalConfirmed) {
+        return Object.freeze({
+          session_id: session.id,
+          turn_id: turn.id,
+          native_turn_id: turn.nativeTurnId,
+          status: turn.status,
+          native_status: turn.nativeTerminalStatus,
+          cancelled: turn.nativeTerminalStatus === 'interrupted',
+          outcome: turn.outcome,
+          acked: turn.interruptAcked,
+          already_terminal: true,
+          uncertain: false,
+          cancellation_unknown: false,
+        });
+      }
+
+      if (raceResult.kind === 'ack_error') {
+        session.threadUncertain = true;
+        const safeErr = Object.freeze({
+          code: raceResult.err instanceof BrainError ? raceResult.err.code : 'provider_unavailable',
+          message: 'Failed to interrupt turn after output limit exceeded.',
+          retryable: false,
+        });
+        turn.interruptError = safeErr;
+        emitRaw(session, turn.id, 'codex.interrupt_unconfirmed', {
+          reason: 'interrupt_failed',
+          code: safeErr.code,
+          message: safeErr.message,
+          acked: false,
+          cancellation_unknown: true,
+          thread_uncertain: true,
+        });
+        return Object.freeze({
+          session_id: session.id,
+          turn_id: turn.id,
+          native_turn_id: turn.nativeTurnId,
+          status: 'unknown',
+          native_status: null,
+          cancelled: false,
+          outcome: raceResult.err?.outcome ?? 'upstream_error',
+          acked: false,
+          already_terminal: true,
+          uncertain: true,
+          cancellation_unknown: true,
+          error: safeErr,
+        });
+      }
+
+      session.threadUncertain = true;
+      turn.interruptTimedOut = true;
+      emitRaw(session, turn.id, 'codex.interrupt_unconfirmed', {
+        reason: turn.interruptAcked ? 'terminal_timeout' : 'interrupt_timeout',
+        code: 'provider_unavailable',
+        message: 'Timed out waiting for native turn termination after output limit exceeded.',
+        acked: turn.interruptAcked,
+        cancellation_unknown: true,
+        thread_uncertain: true,
+      });
+      return Object.freeze({
+        session_id: session.id,
+        turn_id: turn.id,
+        native_turn_id: turn.nativeTurnId,
+        status: 'unknown',
+        native_status: null,
+        cancelled: false,
+        outcome: 'timeout_total',
+        acked: turn.interruptAcked,
+        already_terminal: true,
+        uncertain: true,
+        cancellation_unknown: true,
+      });
+    })();
+  };
+
   const sendInterruptInternal = async (session, turn, timeoutMs) => {
     if (turn.finalized) {
+      if (turn.nativeTerminalConfirmed) {
+        return Object.freeze({
+          session_id: session.id,
+          turn_id: turn.id,
+          native_turn_id: turn.nativeTurnId,
+          status: turn.status === 'uncertain' ? 'unknown' : turn.status,
+          native_status: turn.nativeTerminalStatus,
+          cancelled: turn.nativeTerminalStatus === 'interrupted' || turn.status === 'cancelled',
+          outcome: turn.outcome,
+          acked: turn.interruptAcked,
+          already_terminal: true,
+          uncertain: false,
+          cancellation_unknown: false,
+        });
+      }
+      if (turn.awaitingNativeTerminal) {
+        if (turn.interruptPromise) {
+          return turn.interruptPromise;
+        }
+        if (closed) {
+          return Object.freeze({
+            session_id: session.id,
+            turn_id: turn.id,
+            native_turn_id: turn.nativeTurnId,
+            status: 'unknown',
+            native_status: null,
+            cancelled: false,
+            outcome: turn.outcome,
+            acked: turn.interruptAcked,
+            already_terminal: true,
+            uncertain: true,
+            cancellation_unknown: true,
+          });
+        }
+        startOutputLimitInterrupt(session, turn);
+        return turn.interruptPromise;
+      }
+      if (
+        turn.outcome === 'output_limit_exceeded' &&
+        turn.nativeTurnId &&
+        !turn.nativeTerminalConfirmed
+      ) {
+        return Object.freeze({
+          session_id: session.id,
+          turn_id: turn.id,
+          native_turn_id: turn.nativeTurnId,
+          status: 'unknown',
+          native_status: null,
+          cancelled: false,
+          outcome: turn.outcome,
+          acked: turn.interruptAcked,
+          already_terminal: true,
+          uncertain: true,
+          cancellation_unknown: true,
+        });
+      }
       return Object.freeze({
         session_id: session.id,
         turn_id: turn.id,
@@ -1280,23 +1673,36 @@ export function createCodexStdioBridge({
           duplicate: true,
         });
       }
-      evictIdleSessionIfFull();
-      const result = await sendRequest('thread/start', buildThreadStartParams());
-      const { threadId } = validateThreadResponse(result);
-      if (threadToSession.has(threadId)) {
-        throw new BrainError(
-          'turn_conflict',
-          'Upstream returned a thread ID already bound to another session.',
-          409,
-          false,
-        );
+      const inflight = pendingSessionStarts.get(input.sessionId);
+      if (inflight) {
+        if (inflight.kind !== 'start') {
+          throw new BrainError(
+            'turn_conflict',
+            'sessionId already has a different session operation in flight.',
+            409,
+            false,
+          );
+        }
+        const resolved = await inflight.promise;
+        return Object.freeze({
+          session_id: resolved.session_id,
+          thread_id: resolved.thread_id,
+          duplicate: true,
+        });
       }
-      const session = registerSession(input.sessionId, threadId);
-      return Object.freeze({
-        session_id: session.id,
-        thread_id: session.threadId,
-        duplicate: false,
-      });
+      if (pendingRequests.size >= effectiveLimits.maxPendingRequests) {
+        const busyErr = new BrainError('rate_limited', 'Too many pending upstream requests.', 429, true);
+        busyErr.notSent = true;
+        throw busyErr;
+      }
+      evictIdleSessionIfFull();
+      return runReservedSessionOp(
+        input.sessionId,
+        'start',
+        null,
+        'thread/start',
+        buildThreadStartParams(),
+      );
     },
 
     async resumeSession(input) {
@@ -1323,7 +1729,24 @@ export function createCodexStdioBridge({
           duplicate: true,
         });
       }
-      if (threadToSession.has(params.threadId)) {
+      const inflight = pendingSessionStarts.get(input.sessionId);
+      if (inflight) {
+        if (inflight.kind !== 'resume' || inflight.requestedThreadId !== params.threadId) {
+          throw new BrainError(
+            'turn_conflict',
+            'sessionId already has a different session operation in flight.',
+            409,
+            false,
+          );
+        }
+        const resolved = await inflight.promise;
+        return Object.freeze({
+          session_id: resolved.session_id,
+          thread_id: resolved.thread_id,
+          duplicate: true,
+        });
+      }
+      if (threadToSession.has(params.threadId) || pendingThreadResumes.has(params.threadId)) {
         throw new BrainError(
           'turn_conflict',
           'threadId is already bound to another session.',
@@ -1331,23 +1754,19 @@ export function createCodexStdioBridge({
           false,
         );
       }
-      evictIdleSessionIfFull();
-      const result = await sendRequest('thread/resume', params);
-      const { threadId } = validateThreadResponse(result);
-      if (threadId !== params.threadId && threadToSession.has(threadId)) {
-        throw new BrainError(
-          'turn_conflict',
-          'Resumed thread ID is already bound to another session.',
-          409,
-          false,
-        );
+      if (pendingRequests.size >= effectiveLimits.maxPendingRequests) {
+        const busyErr = new BrainError('rate_limited', 'Too many pending upstream requests.', 429, true);
+        busyErr.notSent = true;
+        throw busyErr;
       }
-      const session = registerSession(input.sessionId, threadId);
-      return Object.freeze({
-        session_id: session.id,
-        thread_id: session.threadId,
-        duplicate: false,
-      });
+      evictIdleSessionIfFull();
+      return runReservedSessionOp(
+        input.sessionId,
+        'resume',
+        params.threadId,
+        'thread/resume',
+        params,
+      );
     },
 
     async submitTurn(input) {
@@ -1431,6 +1850,12 @@ export function createCodexStdioBridge({
         totalTimer: null,
         idleTimer: null,
         finalized: false,
+        awaitingNativeTerminal: false,
+        nativeTerminalConfirmed: false,
+        nativeTerminalStatus: null,
+        interruptError: null,
+        interruptTimedOut: false,
+        nativeTerminalDeferred: null,
         completionDeferred: createDeferred(),
       };
 
@@ -1529,9 +1954,9 @@ export function createCodexStdioBridge({
       // Drain any notifications that arrived BEFORE turn/start response.
       const buffered = earlyBuffers.get(session.threadId);
       earlyBuffers.delete(session.threadId);
-      if (buffered && !turn.finalized) {
+      if (buffered && (!turn.finalized || turn.awaitingNativeTerminal)) {
         for (const item of buffered.items) {
-          if (turn.finalized) {
+          if (turn.finalized && !turn.awaitingNativeTerminal) {
             break;
           }
           const notifTurnId = extractNotificationTurnId(item.method, item.params);
@@ -1542,7 +1967,7 @@ export function createCodexStdioBridge({
       }
 
       // If turn/start response itself reported a terminal status, reconcile.
-      if (!turn.finalized && validatedTurn.status !== 'inProgress') {
+      if ((!turn.finalized || turn.awaitingNativeTerminal) && validatedTurn.status !== 'inProgress') {
         processTurnNotification(session, turn, 'turn/completed', {
           threadId: session.threadId,
           turn: result.turn,
