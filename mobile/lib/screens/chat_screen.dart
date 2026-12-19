@@ -141,6 +141,7 @@ class _ChatScreenState extends State<ChatScreen> {
             textController: _textController,
             inputError: state.inputError,
             isSending: state.isSending,
+            isCancelling: state.isCancelling,
             maxInputLength: _controller.config.maxInputLength,
             onChanged: _handleInputChanged,
             onSend: _handleSend,
@@ -213,6 +214,13 @@ class _ConnectionStatusBanner extends StatelessWidget {
         colorScheme.secondaryContainer,
         colorScheme.onSecondaryContainer,
       ),
+      ConnectionStatus.cancelling => (
+        Icons.cancel_schedule_send_outlined,
+        'Cancel requested',
+        'Waiting for server to confirm cancellation.',
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
+      ),
       ConnectionStatus.pending => (
         Icons.hourglass_empty,
         'Pending local check',
@@ -231,18 +239,26 @@ class _ConnectionStatusBanner extends StatelessWidget {
       ),
       ConnectionStatus.offline => (
         Icons.cloud_off_outlined,
-        'Local brain unavailable',
-        'Could not reach the local server.',
+        lastErrorCode == 'cancellation_unknown'
+            ? 'Cancellation unconfirmed'
+            : 'Local brain unavailable',
+        lastErrorCode == 'cancellation_unknown'
+            ? 'Could not reach the local server to confirm cancellation.'
+            : 'Could not reach the local server.',
         colorScheme.errorContainer,
         colorScheme.onErrorContainer,
       ),
       ConnectionStatus.error => (
         Icons.error_outline,
-        lastErrorCode == 'auth_not_configured' || !hasTransport
-            ? 'Model provider not configured'
-            : 'Request error',
+        lastErrorCode == 'cancellation_unknown'
+            ? 'Cancellation unconfirmed'
+            : (lastErrorCode == 'auth_not_configured' || !hasTransport
+                  ? 'Model provider not configured'
+                  : 'Request error'),
         hasTransport
-            ? 'See error details below.'
+            ? (lastErrorCode == 'cancellation_unknown'
+                  ? 'Server has not confirmed cancellation.'
+                  : 'See error details below.')
             : 'Local-only mode. No backend request was sent.',
         colorScheme.errorContainer,
         colorScheme.onErrorContainer,
@@ -504,6 +520,7 @@ class _Composer extends StatelessWidget {
     required this.textController,
     required this.inputError,
     required this.isSending,
+    required this.isCancelling,
     required this.maxInputLength,
     required this.onChanged,
     required this.onSend,
@@ -513,6 +530,7 @@ class _Composer extends StatelessWidget {
   final TextEditingController textController;
   final String? inputError;
   final bool isSending;
+  final bool isCancelling;
   final int maxInputLength;
   final ValueChanged<String> onChanged;
   final VoidCallback onSend;
@@ -558,8 +576,8 @@ class _Composer extends StatelessWidget {
               children: <Widget>[
                 OutlinedButton(
                   key: const Key('cancel_button'),
-                  onPressed: isSending ? onCancel : null,
-                  child: const Text('Cancel'),
+                  onPressed: (isSending && !isCancelling) ? onCancel : null,
+                  child: Text(isCancelling ? 'Cancelling...' : 'Cancel'),
                 ),
                 const SizedBox(width: 8),
                 FilledButton(

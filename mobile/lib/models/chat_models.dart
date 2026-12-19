@@ -10,6 +10,7 @@ enum ConnectionStatus {
   connected,
   streaming,
   reconnecting,
+  cancelling,
   pending,
   cancelled,
   offline,
@@ -150,6 +151,7 @@ class ChatState {
     required List<ChatMessage> messages,
     required this.connectionStatus,
     this.isSending = false,
+    this.isCancelling = false,
     this.historyTruncated = false,
     this.droppedMessageCount = 0,
     this.activeTurnId,
@@ -170,6 +172,7 @@ class ChatState {
   final List<ChatMessage> messages;
   final ConnectionStatus connectionStatus;
   final bool isSending;
+  final bool isCancelling;
   final bool historyTruncated;
   final int droppedMessageCount;
   final String? activeTurnId;
@@ -183,6 +186,7 @@ class ChatState {
     List<ChatMessage>? messages,
     ConnectionStatus? connectionStatus,
     bool? isSending,
+    bool? isCancelling,
     bool? historyTruncated,
     int? droppedMessageCount,
     String? activeTurnId,
@@ -200,6 +204,7 @@ class ChatState {
       messages: messages ?? this.messages,
       connectionStatus: connectionStatus ?? this.connectionStatus,
       isSending: isSending ?? this.isSending,
+      isCancelling: isCancelling ?? this.isCancelling,
       historyTruncated: historyTruncated ?? this.historyTruncated,
       droppedMessageCount: droppedMessageCount ?? this.droppedMessageCount,
       activeTurnId: clearActiveTurnId
@@ -220,6 +225,7 @@ class ChatState {
             listEquals(other.messages, messages) &&
             other.connectionStatus == connectionStatus &&
             other.isSending == isSending &&
+            other.isCancelling == isCancelling &&
             other.historyTruncated == historyTruncated &&
             other.droppedMessageCount == droppedMessageCount &&
             other.activeTurnId == activeTurnId &&
@@ -235,6 +241,7 @@ class ChatState {
     Object.hashAll(messages),
     connectionStatus,
     isSending,
+    isCancelling,
     historyTruncated,
     droppedMessageCount,
     activeTurnId,

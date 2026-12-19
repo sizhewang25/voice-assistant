@@ -128,6 +128,13 @@ Idempotent cancellation accepting empty body or `{}`:
 - Running turn: transitions immediately to `cancelled`, aborts the upstream request via `AbortController`, emits terminal `turn.cancelled`, closes all SSE listeners, and returns `200 OK` (`cancelled: true`).
 - Already terminal turn: returns `200 OK` (`cancelled: false`) with existing terminal state unchanged.
 
+Client cancellation semantics (`mobile/`):
+
+- In transport mode, cancelling immediately isolates from late SSE/reconnect events, enters `cancelling` (`Cancel requested`), and keeps sending disabled until the server confirms a terminal outcome.
+- If the cancel request fails or returns a non-terminal status, the client visibly surfaces `cancellation_unknown` with sanitized retryability instead of claiming cancellation succeeded. Retryable failures keep Cancel enabled so confirmation can be retried.
+- If the server returns `completed` or `error` first, the client reconciles honestly from the returned snapshot rather than reporting a false cancellation.
+- Cancelling before `createSession` finishes aborts locally without launching `submitTurn`. Cancelling while `submitTurn` is in flight waits for the submission attempt to settle and reconciles/cancels instead of firing a premature `404` race.
+
 ## Default Bounds (`brain/src/config.mjs`)
 
 | Limit | Default |
@@ -166,7 +173,7 @@ Normalized error payload:
 
 Codes: `auth_not_configured`, `invalid_config`, `invalid_request`, `session_not_found`, `turn_not_found`, `turn_conflict`, `history_limit_exceeded`, `replay_window_expired`, `rate_limited`, `provider_unavailable`, `method_not_allowed`, `not_found`, `internal_error`.
 
-Client-only transport codes in `mobile/`: `backend_unavailable`, `invalid_stream`, `invalid_response`.
+Client-only transport codes in `mobile/`: `backend_unavailable`, `invalid_stream`, `invalid_response`, `cancellation_unknown`.
 
 ## Future Voice Extension
 

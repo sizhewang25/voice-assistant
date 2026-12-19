@@ -65,7 +65,11 @@ class ChatController extends ChangeNotifier {
   int _nextMessageSequence = 1;
   int _nextTurnSequence = 1;
   int _turnGeneration = 0;
+  int? _pendingCancelGeneration;
   bool _cancelRequested = false;
+  bool _isCancelling = false;
+  bool _submitInFlight = false;
+  bool _hasSubmittedCurrentTurn = false;
   bool _disposed = false;
   String? _sessionId;
   int _lastEventId = 0;
@@ -126,7 +130,11 @@ class ChatController extends ChangeNotifier {
 
     if (transport != null) {
       final int generation = ++_turnGeneration;
+      _pendingCancelGeneration = null;
       _cancelRequested = false;
+      _isCancelling = false;
+      _submitInFlight = false;
+      _hasSubmittedCurrentTurn = false;
       _activeUserMessageId = messageId;
       _activeAssistantMessageId = null;
 
@@ -135,6 +143,7 @@ class ChatController extends ChangeNotifier {
           messages: history.messages,
           connectionStatus: ConnectionStatus.connecting,
           isSending: true,
+          isCancelling: false,
           historyTruncated: _state.historyTruncated || history.droppedCount > 0,
           droppedMessageCount:
               _state.droppedMessageCount + history.droppedCount,
@@ -312,12 +321,95 @@ class ChatController extends ChangeNotifier {
         );
       }
 
-      final BrainTurnReceipt receipt = await transport.submitTurn(
-        sessionId: sessionId,
-        turnId: turnId,
-        text: text,
-      );
+      _submitInFlight = true;
+      _hasSubmittedCurrentTurn = true;
+      BrainTurnReceipt? receipt;
+      Object? submitError;
+      try {
+        receipt = await transport.submitTurn(
+          sessionId: sessionId,
+          turnId: turnId,
+          text: text,
+        );
+      } catch (error) {
+        submitError = error;
+      } finally {
+        _submitInFlight = false;
+      }
+
+      if (_disposed) {
+        return;
+      }
+
+      final int? pendingCancelGen = _pendingCancelGeneration;
+      if (_cancelRequested && pendingCancelGen != null) {
+        if (submitError != null) {
+          if (submitError is BrainTransportException &&
+              _isDefinitiveSubmitRejection(submitError)) {
+            _pendingCancelGeneration = null;
+            _isCancelling = false;
+            if (_turnGeneration == pendingCancelGen) {
+              _finishWithError(submitError.error, userMessageId: userMessageId);
+            }
+            return;
+          }
+          await _reconcileBackendCancel(
+            transport: transport,
+            cancelGeneration: pendingCancelGen,
+            sessionId: sessionId,
+            turnId: turnId,
+            userMessageId: userMessageId,
+          );
+          return;
+        }
+        if (receipt != null && receipt.error != null) {
+          _pendingCancelGeneration = null;
+          _isCancelling = false;
+          if (_turnGeneration == pendingCancelGen) {
+            _lastEventId = max(_lastEventId, receipt.lastEventId);
+            _finishWithError(receipt.error!, userMessageId: userMessageId);
+          }
+          return;
+        }
+        await _reconcileBackendCancel(
+          transport: transport,
+          cancelGeneration: pendingCancelGen,
+          sessionId: sessionId,
+          turnId: turnId,
+          userMessageId: userMessageId,
+        );
+        return;
+      }
+
       if (_isStaleTurn(generation, turnId)) {
+        return;
+      }
+
+      if (submitError != null) {
+        if (submitError is BrainTransportException) {
+          _finishWithError(submitError.error, userMessageId: userMessageId);
+        } else {
+          _finishWithError(
+            const ChatError(
+              code: 'internal_error',
+              message: 'Unexpected client error while sending message.',
+              retryable: false,
+            ),
+            userMessageId: userMessageId,
+          );
+        }
+        return;
+      }
+
+      if (receipt == null) {
+        _finishWithError(
+          const ChatError(
+            code: 'invalid_response',
+            message: 'Brain server returned an empty turn receipt.',
+            retryable: false,
+          ),
+          userMessageId: userMessageId,
+        );
         return;
       }
 
@@ -635,18 +727,34 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  void _completeActiveTurn() {
+  bool _isDefinitiveSubmitRejection(BrainTransportException error) {
+    final int? status = error.statusCode;
+    if (status == 400 || status == 409 || status == 429) {
+      return true;
+    }
+    return error.error.code == 'auth_not_configured' ||
+        error.error.code == 'invalid_request' ||
+        error.error.code == 'history_limit_exceeded' ||
+        error.error.code == 'turn_conflict' ||
+        error.error.code == 'rate_limited';
+  }
+
+  void _completeActiveTurn({String? userMessageId}) {
     final String? assistantId = _activeAssistantMessageId;
     List<ChatMessage> updated = _state.messages;
-    if (assistantId != null) {
+    if (userMessageId != null || assistantId != null) {
       updated = updated
           .map(
-            (ChatMessage msg) => msg.id == assistantId
+            (ChatMessage msg) =>
+                (msg.id == assistantId || msg.id == userMessageId)
                 ? msg.copyWith(isStreaming: false, clearErrorCode: true)
                 : msg,
           )
           .toList();
     }
+    _pendingCancelGeneration = null;
+    _isCancelling = false;
+    _hasSubmittedCurrentTurn = false;
     _activeUserMessageId = null;
     _activeAssistantMessageId = null;
     _updateState(
@@ -654,6 +762,7 @@ class ChatController extends ChangeNotifier {
         messages: updated,
         connectionStatus: ConnectionStatus.connected,
         isSending: false,
+        isCancelling: false,
         lastEventId: _lastEventId,
         reconnectAttempt: 0,
         clearActiveTurnId: true,
@@ -674,6 +783,9 @@ class ChatController extends ChangeNotifier {
       'cancelled',
       stopStreaming: true,
     );
+    _pendingCancelGeneration = null;
+    _isCancelling = false;
+    _hasSubmittedCurrentTurn = false;
     _activeUserMessageId = null;
     _activeAssistantMessageId = null;
     _updateState(
@@ -681,6 +793,7 @@ class ChatController extends ChangeNotifier {
         messages: updated,
         connectionStatus: ConnectionStatus.cancelled,
         isSending: false,
+        isCancelling: false,
         lastEventId: _lastEventId,
         reconnectAttempt: 0,
         clearActiveTurnId: true,
@@ -706,6 +819,9 @@ class ChatController extends ChangeNotifier {
       stopStreaming: true,
     );
     final bool isOffline = forceOffline || error.code == 'backend_unavailable';
+    _pendingCancelGeneration = null;
+    _isCancelling = false;
+    _hasSubmittedCurrentTurn = false;
     _activeUserMessageId = null;
     _activeAssistantMessageId = null;
     _updateState(
@@ -715,9 +831,52 @@ class ChatController extends ChangeNotifier {
             ? ConnectionStatus.offline
             : ConnectionStatus.error,
         isSending: false,
+        isCancelling: false,
         lastEventId: _lastEventId,
         reconnectAttempt: 0,
         clearActiveTurnId: true,
+        lastError: error,
+      ),
+    );
+  }
+
+  void _finishCancelUnconfirmed(
+    ChatError error, {
+    required String? userMessageId,
+    bool isOffline = false,
+  }) {
+    _pendingCancelGeneration = null;
+    _isCancelling = false;
+    List<ChatMessage> updated = _state.messages;
+    if (_activeAssistantMessageId != null) {
+      updated = updated
+          .map(
+            (ChatMessage msg) => msg.id == _activeAssistantMessageId
+                ? msg.copyWith(
+                    isStreaming: false,
+                    errorCode: error.retryable ? msg.errorCode : error.code,
+                  )
+                : msg,
+          )
+          .toList();
+    }
+    if (!error.retryable) {
+      updated = _withMessageErrorCode(updated, userMessageId, error.code);
+      _hasSubmittedCurrentTurn = false;
+      _activeUserMessageId = null;
+      _activeAssistantMessageId = null;
+    }
+    _updateState(
+      _state.copyWith(
+        messages: updated,
+        connectionStatus: isOffline
+            ? ConnectionStatus.offline
+            : ConnectionStatus.error,
+        isSending: error.retryable,
+        isCancelling: false,
+        lastEventId: _lastEventId,
+        reconnectAttempt: 0,
+        clearActiveTurnId: !error.retryable,
         lastError: error,
       ),
     );
@@ -755,11 +914,14 @@ class ChatController extends ChangeNotifier {
 
   /// Cancels the active turn if one exists.
   ///
-  /// Idempotent: returns `false` when no turn is currently active. Immediately
-  /// isolates the cancelled turn from any late streaming or reconnect events.
+  /// Idempotent: returns `false` when no turn is active or a cancellation
+  /// request is already awaiting server confirmation. Immediately isolates the
+  /// cancelled turn from late SSE/reconnect events while keeping transport-mode
+  /// state at [ConnectionStatus.cancelling] until the server confirms a
+  /// terminal outcome.
   bool cancelActiveTurn() {
     final String? turnId = _state.activeTurnId;
-    if (_disposed || !_state.isSending || turnId == null) {
+    if (_disposed || !_state.isSending || _isCancelling || turnId == null) {
       return false;
     }
 
@@ -769,27 +931,135 @@ class ChatController extends ChangeNotifier {
     final String? sessionId = _sessionId;
     final ChatTransport? transport = _transport;
 
-    _turnGeneration += 1;
+    final int cancelGeneration = ++_turnGeneration;
     _cancelRequested = true;
     _abortReconnectWait();
     unawaited(_cancelActiveSubscription());
-    _markTurnCancelled(userMsgId);
 
-    if (transport != null && sessionId != null) {
-      unawaited(_sendCancelBestEffort(transport, sessionId, turnId));
+    // Offline pending gate or cancelled before submitTurn ever left the client:
+    // no server turn was created, so local confirmation is honest.
+    if (transport == null || sessionId == null || !_hasSubmittedCurrentTurn) {
+      _markTurnCancelled(userMsgId);
+      return true;
     }
+
+    _isCancelling = true;
+    final List<ChatMessage> pausedMessages = _activeAssistantMessageId == null
+        ? _state.messages
+        : _state.messages
+              .map(
+                (ChatMessage msg) => msg.id == _activeAssistantMessageId
+                    ? msg.copyWith(isStreaming: false)
+                    : msg,
+              )
+              .toList();
+    _updateState(
+      _state.copyWith(
+        messages: pausedMessages,
+        connectionStatus: ConnectionStatus.cancelling,
+        isSending: true,
+        isCancelling: true,
+        reconnectAttempt: 0,
+        clearLastError: true,
+      ),
+    );
+
+    if (_submitInFlight) {
+      // Wait for the in-flight submitTurn call to settle before sending cancel
+      // so we avoid a premature 404 race and reconcile the true server state.
+      _pendingCancelGeneration = cancelGeneration;
+      return true;
+    }
+
+    unawaited(
+      _reconcileBackendCancel(
+        transport: transport,
+        cancelGeneration: cancelGeneration,
+        sessionId: sessionId,
+        turnId: turnId,
+        userMessageId: userMsgId,
+      ),
+    );
     return true;
   }
 
-  Future<void> _sendCancelBestEffort(
-    ChatTransport transport,
-    String sessionId,
-    String turnId,
-  ) async {
+  Future<void> _reconcileBackendCancel({
+    required ChatTransport transport,
+    required int cancelGeneration,
+    required String sessionId,
+    required String turnId,
+    required String? userMessageId,
+  }) async {
     try {
-      await transport.cancelTurn(sessionId: sessionId, turnId: turnId);
+      final BrainTurnSnapshot snapshot = await transport.cancelTurn(
+        sessionId: sessionId,
+        turnId: turnId,
+      );
+      if (_disposed || _turnGeneration != cancelGeneration) {
+        return;
+      }
+
+      _lastEventId = max(_lastEventId, snapshot.lastEventId);
+      switch (snapshot.status) {
+        case 'cancelled':
+          _markTurnCancelled(userMessageId);
+        case 'completed':
+          if (snapshot.assistantText.isNotEmpty) {
+            _upsertAssistantText(snapshot.assistantText, isStreaming: false);
+          }
+          _completeActiveTurn(userMessageId: userMessageId);
+        case 'error':
+          if (snapshot.assistantText.isNotEmpty) {
+            _upsertAssistantText(snapshot.assistantText, isStreaming: false);
+          }
+          _finishWithError(
+            snapshot.error ??
+                const ChatError(
+                  code: 'provider_unavailable',
+                  message: 'Turn failed on the brain server.',
+                  retryable: false,
+                ),
+            userMessageId: userMessageId,
+          );
+        default:
+          _finishCancelUnconfirmed(
+            const ChatError(
+              code: 'cancellation_unknown',
+              message:
+                  'Server did not confirm terminal cancellation. '
+                  'The turn may still be running.',
+              retryable: true,
+            ),
+            userMessageId: userMessageId,
+          );
+      }
+    } on BrainTransportException catch (error) {
+      if (_disposed || _turnGeneration != cancelGeneration) {
+        return;
+      }
+      _finishCancelUnconfirmed(
+        ChatError(
+          code: 'cancellation_unknown',
+          message:
+              'Cancellation could not be confirmed: ${error.error.message}',
+          retryable: error.error.retryable,
+        ),
+        userMessageId: userMessageId,
+        isOffline: error.error.code == 'backend_unavailable',
+      );
     } catch (_) {
-      // Cancel state is already isolated locally; ignore late backend errors.
+      if (_disposed || _turnGeneration != cancelGeneration) {
+        return;
+      }
+      _finishCancelUnconfirmed(
+        const ChatError(
+          code: 'cancellation_unknown',
+          message:
+              'Cancellation could not be confirmed due to an unexpected error.',
+          retryable: true,
+        ),
+        userMessageId: userMessageId,
+      );
     }
   }
 
@@ -808,9 +1078,13 @@ class ChatController extends ChangeNotifier {
     }
     final ConnectionStatus nextStatus;
     if (_state.isSending) {
-      nextStatus = _transport != null
-          ? ConnectionStatus.streaming
-          : ConnectionStatus.pending;
+      if (_cancelRequested) {
+        nextStatus = ConnectionStatus.cancelling;
+      } else {
+        nextStatus = _transport != null
+            ? ConnectionStatus.streaming
+            : ConnectionStatus.pending;
+      }
     } else if (_transport == null) {
       nextStatus = ConnectionStatus.notConfigured;
     } else if (_state.connectionStatus == ConnectionStatus.offline) {
@@ -834,9 +1108,13 @@ class ChatController extends ChangeNotifier {
     _activeAssistantMessageId = null;
     final ConnectionStatus nextStatus;
     if (_state.isSending) {
-      nextStatus = _transport != null
-          ? ConnectionStatus.streaming
-          : ConnectionStatus.pending;
+      if (_cancelRequested) {
+        nextStatus = ConnectionStatus.cancelling;
+      } else {
+        nextStatus = _transport != null
+            ? ConnectionStatus.streaming
+            : ConnectionStatus.pending;
+      }
     } else if (_transport != null && _sessionId != null) {
       nextStatus = ConnectionStatus.connected;
     } else {
@@ -847,6 +1125,7 @@ class ChatController extends ChangeNotifier {
         messages: const <ChatMessage>[],
         connectionStatus: nextStatus,
         isSending: _state.isSending,
+        isCancelling: _state.isCancelling,
         activeTurnId: _state.activeTurnId,
         sessionId: _sessionId,
         lastEventId: _lastEventId,

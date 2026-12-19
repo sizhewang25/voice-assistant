@@ -11,6 +11,8 @@ class _FakeTestTransport implements ChatTransport {
   _FakeTestTransport({
     required this.streamFactory,
     this.createSessionHandler,
+    this.submitTurnHandler,
+    this.cancelTurnHandler,
     this.snapshotHandler,
   });
 
@@ -21,10 +23,15 @@ class _FakeTestTransport implements ChatTransport {
   )
   streamFactory;
   final Future<BrainSession> Function()? createSessionHandler;
+  final Future<BrainTurnReceipt> Function(String sid, String tid, String text)?
+  submitTurnHandler;
+  final Future<BrainTurnSnapshot> Function(String sid, String tid)?
+  cancelTurnHandler;
   final Future<BrainTurnSnapshot> Function(String sid, String tid)?
   snapshotHandler;
 
   final List<int> requestedCursors = <int>[];
+  final List<String> submittedTurnIds = <String>[];
   final List<String> cancelledTurnIds = <String>[];
 
   @override
@@ -47,6 +54,10 @@ class _FakeTestTransport implements ChatTransport {
     required String turnId,
     required String text,
   }) {
+    submittedTurnIds.add(turnId);
+    if (submitTurnHandler != null) {
+      return submitTurnHandler!(sessionId, turnId, text);
+    }
     return Future<BrainTurnReceipt>.value(
       BrainTurnReceipt(
         sessionId: sessionId,
@@ -74,6 +85,9 @@ class _FakeTestTransport implements ChatTransport {
     required String turnId,
   }) {
     cancelledTurnIds.add(turnId);
+    if (cancelTurnHandler != null) {
+      return cancelTurnHandler!(sessionId, turnId);
+    }
     return Future<BrainTurnSnapshot>.value(
       BrainTurnSnapshot(
         sessionId: sessionId,
@@ -245,11 +259,14 @@ void main() {
       expect(controller.state.messages[1].isStreaming, isFalse);
     });
 
-    test('cancel isolates late deltas, completions, and errors', () async {
+    test('waits for delayed cancel ack, isolates late events, and confirms cancelled', () async {
       final StreamController<BrainTurnEvent> sc =
           StreamController<BrainTurnEvent>.broadcast();
+      final Completer<BrainTurnSnapshot> cancelAck =
+          Completer<BrainTurnSnapshot>();
       final _FakeTestTransport transport = _FakeTestTransport(
         streamFactory: (_, _, _) => sc.stream,
+        cancelTurnHandler: (_, _) => cancelAck.future,
       );
       final ChatController controller = ChatController(transport: transport);
       addTearDown(controller.dispose);
@@ -263,19 +280,266 @@ void main() {
       await pumpEventQueue();
 
       expect(controller.cancelActiveTurn(), isTrue);
-      expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+      expect(controller.state.connectionStatus, ConnectionStatus.cancelling);
+      expect(controller.state.isSending, isTrue);
+      expect(controller.state.isCancelling, isTrue);
+      expect(controller.state.messages[1].isStreaming, isFalse);
+      expect(controller.state.messages[1].errorCode, isNull);
+      expect(controller.submit('blocked while cancelling'), isFalse);
+      expect(controller.cancelActiveTurn(), isFalse);
       expect(transport.cancelledTurnIds, <String>['turn_1']);
 
-      // Late events arriving after cancel must not mutate state.
+      // Late events arriving before cancel ack must be isolated.
       sc.add(_ev(3, 'message.delta', <String, dynamic>{'text': 'LATE'}));
       sc.add(_ev(4, 'turn.completed', <String, dynamic>{'length': 11}));
       await pumpEventQueue();
 
+      expect(controller.state.connectionStatus, ConnectionStatus.cancelling);
+      expect(controller.state.messages[1].text, 'partial');
+
+      cancelAck.complete(
+        const BrainTurnSnapshot(
+          sessionId: 'sess_test',
+          turnId: 'turn_1',
+          status: 'cancelled',
+          userText: 'stop',
+          assistantText: 'partial',
+          committed: false,
+          lastEventId: 3,
+        ),
+      );
+      await pumpEventQueue();
+
       expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+      expect(controller.state.isSending, isFalse);
+      expect(controller.state.isCancelling, isFalse);
       expect(controller.state.messages[1].text, 'partial');
       expect(controller.state.messages[1].errorCode, 'cancelled');
       expect(controller.state.messages[1].isStreaming, isFalse);
       expect(controller.state.lastError, isNull);
+    });
+
+    test(
+      'surfaces cancellation_unknown on failed cancel and allows retry',
+      () async {
+        int cancelAttempts = 0;
+        final StreamController<BrainTurnEvent> sc =
+            StreamController<BrainTurnEvent>.broadcast();
+        final _FakeTestTransport transport = _FakeTestTransport(
+          streamFactory: (_, _, _) => sc.stream,
+          cancelTurnHandler: (String sid, String tid) async {
+            cancelAttempts += 1;
+            if (cancelAttempts == 1) {
+              throw const BrainTransportException(
+                ChatError(
+                  code: 'backend_unavailable',
+                  message: 'Local brain server is unavailable.',
+                  retryable: true,
+                ),
+              );
+            }
+            return BrainTurnSnapshot(
+              sessionId: sid,
+              turnId: tid,
+              status: 'cancelled',
+              userText: 'stop',
+              assistantText: 'partial',
+              committed: false,
+              lastEventId: 3,
+            );
+          },
+        );
+        final ChatController controller = ChatController(transport: transport);
+        addTearDown(controller.dispose);
+        addTearDown(sc.close);
+
+        expect(controller.submit('stop'), isTrue);
+        await pumpEventQueue();
+        sc.add(_ev(1, 'turn.started'));
+        sc.add(_ev(2, 'message.delta', <String, dynamic>{'text': 'partial'}));
+        await pumpEventQueue();
+
+        expect(controller.cancelActiveTurn(), isTrue);
+        await pumpEventQueue();
+
+        expect(controller.state.connectionStatus, ConnectionStatus.offline);
+        expect(controller.state.isSending, isTrue);
+        expect(controller.state.isCancelling, isFalse);
+        expect(controller.state.lastError?.code, 'cancellation_unknown');
+        expect(controller.state.lastError?.retryable, isTrue);
+        expect(controller.state.messages[1].errorCode, isNull);
+        expect(controller.submit('blocked while unconfirmed'), isFalse);
+
+        // Retry cancel succeeds and transitions honestly to cancelled.
+        expect(controller.cancelActiveTurn(), isTrue);
+        await pumpEventQueue();
+        expect(cancelAttempts, 2);
+        expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+        expect(controller.state.isSending, isFalse);
+        expect(controller.state.lastError, isNull);
+      },
+    );
+
+    test(
+      'reconciles completed-before-cancel race honestly from snapshot',
+      () async {
+        final StreamController<BrainTurnEvent> sc =
+            StreamController<BrainTurnEvent>.broadcast();
+        final _FakeTestTransport transport = _FakeTestTransport(
+          streamFactory: (_, _, _) => sc.stream,
+          cancelTurnHandler: (String sid, String tid) async =>
+              BrainTurnSnapshot(
+                sessionId: sid,
+                turnId: tid,
+                status: 'completed',
+                userText: 'stop',
+                assistantText: 'full completed output',
+                committed: true,
+                lastEventId: 5,
+              ),
+        );
+        final ChatController controller = ChatController(transport: transport);
+        addTearDown(controller.dispose);
+        addTearDown(sc.close);
+
+        expect(controller.submit('stop'), isTrue);
+        await pumpEventQueue();
+        sc.add(_ev(1, 'turn.started'));
+        sc.add(_ev(2, 'message.delta', <String, dynamic>{'text': 'full '}));
+        await pumpEventQueue();
+
+        expect(controller.cancelActiveTurn(), isTrue);
+        await pumpEventQueue();
+
+        expect(controller.state.connectionStatus, ConnectionStatus.connected);
+        expect(controller.state.isSending, isFalse);
+        expect(controller.state.isCancelling, isFalse);
+        expect(controller.state.lastEventId, 5);
+        expect(controller.state.lastError, isNull);
+        expect(controller.state.messages[0].errorCode, isNull);
+        expect(controller.state.messages[1].text, 'full completed output');
+        expect(controller.state.messages[1].errorCode, isNull);
+        expect(controller.state.messages[1].isStreaming, isFalse);
+      },
+    );
+
+    test(
+      'cancel before createSession completes never calls submitTurn',
+      () async {
+        final Completer<BrainSession> sessionGate = Completer<BrainSession>();
+        final _FakeTestTransport transport = _FakeTestTransport(
+          createSessionHandler: () => sessionGate.future,
+          streamFactory: (_, _, _) => const Stream<BrainTurnEvent>.empty(),
+        );
+        final ChatController controller = ChatController(transport: transport);
+        addTearDown(controller.dispose);
+
+        expect(controller.submit('hello'), isTrue);
+        expect(controller.cancelActiveTurn(), isTrue);
+        expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+        expect(controller.state.isSending, isFalse);
+
+        sessionGate.complete(
+          const BrainSession(
+            sessionId: 'sess_late',
+            lastEventId: 0,
+            providerConfigured: true,
+          ),
+        );
+        await pumpEventQueue();
+
+        expect(transport.submittedTurnIds, isEmpty);
+        expect(transport.cancelledTurnIds, isEmpty);
+        expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+      },
+    );
+
+    test(
+      'cancel while submitTurn is in flight waits to reconcile and skips SSE',
+      () async {
+        final Completer<BrainTurnReceipt> submitGate =
+            Completer<BrainTurnReceipt>();
+        final _FakeTestTransport transport = _FakeTestTransport(
+          submitTurnHandler: (_, _, _) => submitGate.future,
+          streamFactory: (_, _, _) => const Stream<BrainTurnEvent>.empty(),
+          cancelTurnHandler: (String sid, String tid) async =>
+              BrainTurnSnapshot(
+                sessionId: sid,
+                turnId: tid,
+                status: 'cancelled',
+                userText: 'race',
+                assistantText: '',
+                committed: false,
+                lastEventId: 2,
+              ),
+        );
+        final ChatController controller = ChatController(transport: transport);
+        addTearDown(controller.dispose);
+
+        expect(controller.submit('race'), isTrue);
+        await pumpEventQueue();
+
+        expect(controller.cancelActiveTurn(), isTrue);
+        expect(controller.state.connectionStatus, ConnectionStatus.cancelling);
+        expect(controller.state.isSending, isTrue);
+        // Must not fire premature cancel before submitTurn settles.
+        expect(transport.cancelledTurnIds, isEmpty);
+
+        submitGate.complete(
+          const BrainTurnReceipt(
+            sessionId: 'sess_test',
+            turnId: 'turn_1',
+            status: 'running',
+            firstAvailableEventId: 1,
+            lastEventId: 1,
+          ),
+        );
+        await pumpEventQueue();
+
+        expect(transport.requestedCursors, isEmpty);
+        expect(transport.cancelledTurnIds, <String>['turn_1']);
+        expect(controller.state.connectionStatus, ConnectionStatus.cancelled);
+        expect(controller.state.isSending, isFalse);
+        expect(controller.state.isCancelling, isFalse);
+      },
+    );
+
+    test('reconciles error-before-cancel race honestly', () async {
+      final StreamController<BrainTurnEvent> sc =
+          StreamController<BrainTurnEvent>.broadcast();
+      final _FakeTestTransport transport = _FakeTestTransport(
+        streamFactory: (_, _, _) => sc.stream,
+        cancelTurnHandler: (String sid, String tid) async => BrainTurnSnapshot(
+          sessionId: sid,
+          turnId: tid,
+          status: 'error',
+          userText: 'stop',
+          assistantText: 'partial',
+          committed: false,
+          lastEventId: 3,
+          error: const ChatError(
+            code: 'provider_unavailable',
+            message: 'Upstream model stream timed out.',
+            retryable: true,
+          ),
+        ),
+      );
+      final ChatController controller = ChatController(transport: transport);
+      addTearDown(controller.dispose);
+      addTearDown(sc.close);
+
+      expect(controller.submit('stop'), isTrue);
+      await pumpEventQueue();
+      sc.add(_ev(1, 'turn.started'));
+      await pumpEventQueue();
+
+      expect(controller.cancelActiveTurn(), isTrue);
+      await pumpEventQueue();
+
+      expect(controller.state.connectionStatus, ConnectionStatus.error);
+      expect(controller.state.isSending, isFalse);
+      expect(controller.state.lastError?.code, 'provider_unavailable');
+      expect(controller.state.messages[1].errorCode, 'provider_unavailable');
     });
 
     test('surfaces offline state honestly when createSession fails', () async {
