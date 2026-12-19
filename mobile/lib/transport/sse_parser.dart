@@ -122,10 +122,11 @@ class SseParser {
       case 'event':
         _eventType = value;
       case 'data':
-        _bufferedChars += value.length;
-        if (_bufferedChars > maxBufferBytes) {
+        final int nextBufferedChars = _bufferedChars + value.length + 1;
+        if (nextBufferedChars > maxBufferBytes) {
           throw const FormatException('SSE data payload exceeded limit.');
         }
+        _bufferedChars = nextBufferedChars;
         _dataLines.add(value);
       default:
         break;
