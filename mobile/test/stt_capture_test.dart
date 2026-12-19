@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,10 +13,14 @@ class _FakeAudioCapture implements AudioCaptureService {
   int cancels = 0;
   Uint8List bytesToReturn = Uint8List.fromList(<int>[1, 2, 3, 4]);
   Object? startError;
+  Completer<void>? startGate;
 
   @override
   Future<void> startRecording() async {
     starts += 1;
+    if (startGate != null) {
+      await startGate!.future;
+    }
     if (startError != null) {
       throw startError!;
     }
@@ -44,6 +49,7 @@ class _FakeSttTransport implements SttTransport {
     required Uint8List audioBytes,
     String contentType = 'audio/wav',
     String? language,
+    SttCancelToken? cancelToken,
   }) async {
     calls += 1;
     return result!;
@@ -113,5 +119,56 @@ void main() {
     expect(find.byKey(const Key('voice_error_text')), findsOneWidget);
     expect(find.textContaining('permission_denied'), findsOneWidget);
     expect(stt.calls, 0);
+  });
+
+  testWidgets(
+    'Empty transcript surfaces honest error without modifying input',
+    (WidgetTester tester) async {
+      final _FakeAudioCapture capture = _FakeAudioCapture();
+      final _FakeSttTransport stt = _FakeSttTransport(
+        result: const SttTranscriptionResult(text: '   '),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatScreen(audioCaptureService: capture, sttTransport: stt),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('voice_record_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('voice_record_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('No speech detected'), findsOneWidget);
+      expect(find.byKey(const Key('empty_conversation')), findsOneWidget);
+    },
+  );
+
+  testWidgets('Disposing while startRecording is pending cancels leaked mic', (
+    WidgetTester tester,
+  ) async {
+    final Completer<void> gate = Completer<void>();
+    final _FakeAudioCapture capture = _FakeAudioCapture()..startGate = gate;
+    final _FakeSttTransport stt = _FakeSttTransport(
+      result: const SttTranscriptionResult(text: 'unused'),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ChatScreen(audioCaptureService: capture, sttTransport: stt),
+      ),
+    );
+
+    await tester.tap(find.byKey(const Key('voice_record_button')));
+    await tester.pump();
+    // Dispose while startRecording is still in flight.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    expect(capture.cancels, 1);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    // Guarded post-await cancel ensures mic is never left open.
+    expect(capture.cancels, 2);
   });
 }

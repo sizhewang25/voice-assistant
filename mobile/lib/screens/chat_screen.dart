@@ -31,6 +31,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   _VoiceInputStage _voiceStage = _VoiceInputStage.idle;
+  bool _voiceStartInFlight = false;
+  SttCancelToken? _activeSttCancelToken;
   String? _voiceStatus;
   String? _voiceError;
 
@@ -106,7 +108,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _handleVoiceButton() async {
-    if (_voiceStage == _VoiceInputStage.transcribing) {
+    if (_voiceStage == _VoiceInputStage.transcribing || _voiceStartInFlight) {
       return;
     }
     if (_voiceStage == _VoiceInputStage.recording) {
@@ -121,6 +123,7 @@ class _ChatScreenState extends State<ChatScreen> {
       });
       return;
     }
+    _voiceStartInFlight = true;
     setState(() {
       _voiceError = null;
       _voiceStatus = 'Recording... tap Stop to transcribe.';
@@ -128,6 +131,11 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     try {
       await _audioCapture.startRecording();
+      if (!mounted) {
+        // Widget disposed while startRecording/permission prompt was pending.
+        await _audioCapture.cancelRecording();
+        return;
+      }
     } on AudioCaptureException catch (error) {
       if (!mounted) {
         return;
@@ -146,11 +154,15 @@ class _ChatScreenState extends State<ChatScreen> {
         _voiceStatus = null;
         _voiceError = 'Unable to start microphone recording.';
       });
+    } finally {
+      _voiceStartInFlight = false;
     }
   }
 
   Future<void> _stopAndTranscribe() async {
     final SttTransport? stt = widget.sttTransport ?? _controller.sttTransport;
+    final SttCancelToken cancelToken = SttCancelToken();
+    _activeSttCancelToken = cancelToken;
     setState(() {
       _voiceStage = _VoiceInputStage.transcribing;
       _voiceStatus = 'Transcribing audio...';
@@ -158,6 +170,9 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     try {
       final audioBytes = await _audioCapture.stopRecording();
+      if (!mounted || cancelToken.isCancelled) {
+        return;
+      }
       if (stt == null) {
         throw const BrainTransportException(
           ChatError(
@@ -169,8 +184,9 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       final SttTranscriptionResult result = await stt.transcribeAudio(
         audioBytes: audioBytes,
+        cancelToken: cancelToken,
       );
-      if (!mounted) {
+      if (!mounted || cancelToken.isCancelled) {
         return;
       }
       final String transcript = result.text.trim();
@@ -222,11 +238,17 @@ class _ChatScreenState extends State<ChatScreen> {
         _voiceStatus = null;
         _voiceError = 'Transcription failed unexpectedly.';
       });
+    } finally {
+      if (identical(_activeSttCancelToken, cancelToken)) {
+        _activeSttCancelToken = null;
+      }
     }
   }
 
   @override
   void dispose() {
+    _activeSttCancelToken?.cancel();
+    _activeSttCancelToken = null;
     if (_voiceStage == _VoiceInputStage.recording) {
       _audioCapture.cancelRecording();
     }

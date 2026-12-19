@@ -33,6 +33,7 @@ class MainActivity : FlutterActivity() {
     private val isRecording = AtomicBoolean(false)
     private var pcmBuffer = ByteArrayOutputStream()
     private val bufferLock = Any()
+    private val recorderLock = Any()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -153,11 +154,15 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun stopInternal(): ByteArray {
-        isRecording.set(false)
-        val thread = recordingThread
-        recordingThread = null
-        val recorder = audioRecord
-        audioRecord = null
+        val thread: Thread?
+        val recorder: AudioRecord?
+        synchronized(recorderLock) {
+            isRecording.set(false)
+            thread = recordingThread
+            recordingThread = null
+            recorder = audioRecord
+            audioRecord = null
+        }
         try {
             recorder?.stop()
         } catch (_: IllegalStateException) {
@@ -177,7 +182,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun handleStopRecording(result: MethodChannel.Result) {
-        if (audioRecord == null && !isRecording.get()) {
+        val active = synchronized(recorderLock) {
+            audioRecord != null || isRecording.get()
+        }
+        if (!active) {
             result.error("not_recording", "No active recording to stop.", null)
             return
         }
@@ -219,7 +227,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         stopInternal()
+        val pending = pendingPermissionResult
         pendingPermissionResult = null
+        pending?.error("permission_cancelled", "Activity destroyed before permission result.", null)
         super.onDestroy()
     }
 }

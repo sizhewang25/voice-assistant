@@ -285,12 +285,43 @@ class SttTranscriptionResult {
   final int? durationMs;
 }
 
+/// Cooperative cancellation token for in-flight STT audio uploads.
+class SttCancelToken {
+  bool _cancelled = false;
+  VoidCallback? _onCancel;
+
+  bool get isCancelled => _cancelled;
+
+  void attach(VoidCallback onCancel) {
+    if (_cancelled) {
+      onCancel();
+      return;
+    }
+    _onCancel = onCancel;
+  }
+
+  void detach() {
+    _onCancel = null;
+  }
+
+  void cancel() {
+    if (_cancelled) {
+      return;
+    }
+    _cancelled = true;
+    final VoidCallback? callback = _onCancel;
+    _onCancel = null;
+    callback?.call();
+  }
+}
+
 /// Optional speech-to-text upload capability exposed by the brain server.
 abstract class SttTransport {
   Future<SttTranscriptionResult> transcribeAudio({
     required Uint8List audioBytes,
     String contentType = 'audio/wav',
     String? language,
+    SttCancelToken? cancelToken,
   });
 }
 
@@ -724,17 +755,38 @@ class HttpChatTransport implements ChatTransport, SttTransport {
     }
   }
 
+  static const int maxAudioUploadBytes = 5 * 1024 * 1024;
+
   @override
   Future<SttTranscriptionResult> transcribeAudio({
     required Uint8List audioBytes,
     String contentType = 'audio/wav',
     String? language,
+    SttCancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled == true) {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'turn_cancelled',
+          message: 'Audio upload was cancelled.',
+          retryable: false,
+        ),
+      );
+    }
     if (audioBytes.isEmpty) {
       throw const BrainTransportException(
         ChatError(
           code: 'empty_audio',
           message: 'No audio was captured to transcribe.',
+          retryable: false,
+        ),
+      );
+    }
+    if (audioBytes.length > maxAudioUploadBytes) {
+      throw const BrainTransportException(
+        ChatError(
+          code: 'payload_too_large',
+          message: 'Audio recording exceeds the maximum upload size.',
           retryable: false,
         ),
       );
@@ -745,10 +797,25 @@ class HttpChatTransport implements ChatTransport, SttTransport {
         queryParameters: <String, String>{'language': language.trim()},
       );
     }
+    HttpClientRequest? activeRequest;
     try {
       final HttpClientRequest request = await _httpClient
           .postUrl(uri)
           .timeout(const Duration(seconds: 25));
+      activeRequest = request;
+      cancelToken?.attach(() {
+        request.abort();
+      });
+      if (cancelToken?.isCancelled == true) {
+        request.abort();
+        throw const BrainTransportException(
+          ChatError(
+            code: 'turn_cancelled',
+            message: 'Audio upload was cancelled.',
+            retryable: false,
+          ),
+        );
+      }
       request.followRedirects = false;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       request.headers.set(HttpHeaders.contentTypeHeader, contentType);
@@ -781,7 +848,20 @@ class HttpChatTransport implements ChatTransport, SttTransport {
         ),
       );
     } catch (error) {
+      if (cancelToken?.isCancelled == true) {
+        throw const BrainTransportException(
+          ChatError(
+            code: 'turn_cancelled',
+            message: 'Audio upload was cancelled.',
+            retryable: false,
+          ),
+        );
+      }
       throw _mapTransportError(error);
+    } finally {
+      cancelToken?.detach();
+      activeRequest = null;
+      assert(activeRequest == null);
     }
   }
 

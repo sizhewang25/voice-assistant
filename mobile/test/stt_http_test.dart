@@ -70,6 +70,45 @@ void main() {
             ),
           ),
         );
+
+        await expectLater(
+          transport.transcribeAudio(audioBytes: Uint8List(0)),
+          throwsA(
+            isA<BrainTransportException>().having(
+              (BrainTransportException e) => e.error.code,
+              'code',
+              'empty_audio',
+            ),
+          ),
+        );
+
+        await expectLater(
+          transport.transcribeAudio(
+            audioBytes: Uint8List(HttpChatTransport.maxAudioUploadBytes + 1),
+          ),
+          throwsA(
+            isA<BrainTransportException>().having(
+              (BrainTransportException e) => e.error.code,
+              'code',
+              'payload_too_large',
+            ),
+          ),
+        );
+
+        final SttCancelToken preCancelled = SttCancelToken()..cancel();
+        await expectLater(
+          transport.transcribeAudio(
+            audioBytes: Uint8List.fromList(<int>[82, 73, 70, 70]),
+            cancelToken: preCancelled,
+          ),
+          throwsA(
+            isA<BrainTransportException>().having(
+              (BrainTransportException e) => e.error.code,
+              'code',
+              'turn_cancelled',
+            ),
+          ),
+        );
       } finally {
         transport.close();
         await server.close(force: true);
