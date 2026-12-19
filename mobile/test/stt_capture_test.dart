@@ -51,45 +51,47 @@ class _FakeSttTransport implements SttTransport {
 }
 
 void main() {
-  testWidgets('Mic flow records, transcribes into editable input without auto-send', (WidgetTester tester) async {
-    final _FakeAudioCapture capture = _FakeAudioCapture();
-    final _FakeSttTransport stt = _FakeSttTransport(
-      result: const SttTranscriptionResult(
-        text: 'Check Boston weather',
-        language: 'en',
-        durationMs: 250,
-      ),
-    );
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: ChatScreen(
-          audioCaptureService: capture,
-          sttTransport: stt,
+  testWidgets(
+    'Mic flow records, transcribes into editable input without auto-send',
+    (WidgetTester tester) async {
+      final _FakeAudioCapture capture = _FakeAudioCapture();
+      final _FakeSttTransport stt = _FakeSttTransport(
+        result: const SttTranscriptionResult(
+          text: 'Check Boston weather',
+          language: 'en',
+          durationMs: 250,
         ),
-      ),
-    );
+      );
 
-    expect(find.text('Mic'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('voice_record_button')));
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatScreen(audioCaptureService: capture, sttTransport: stt),
+        ),
+      );
 
-    expect(capture.starts, 1);
-    expect(find.text('Stop'), findsOneWidget);
-    expect(find.textContaining('Recording...'), findsOneWidget);
+      expect(find.text('Mic'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('voice_record_button')));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('voice_record_button')));
-    await tester.pumpAndSettle();
+      expect(capture.starts, 1);
+      expect(find.text('Stop'), findsOneWidget);
+      expect(find.textContaining('Recording...'), findsOneWidget);
 
-    expect(capture.stops, 1);
-    expect(stt.calls, 1);
-    expect(find.text('Check Boston weather'), findsOneWidget);
-    expect(find.byKey(const Key('voice_status_text')), findsOneWidget);
-    // Editable in TextField, never auto-sent as a message bubble.
-    expect(find.byKey(const Key('empty_conversation')), findsOneWidget);
-  });
+      await tester.tap(find.byKey(const Key('voice_record_button')));
+      await tester.pumpAndSettle();
 
-  testWidgets('Mic permission denial shows honest inline error', (WidgetTester tester) async {
+      expect(capture.stops, 1);
+      expect(stt.calls, 1);
+      expect(find.text('Check Boston weather'), findsOneWidget);
+      expect(find.byKey(const Key('voice_status_text')), findsOneWidget);
+      // Editable in TextField, never auto-sent as a message bubble.
+      expect(find.byKey(const Key('empty_conversation')), findsOneWidget);
+    },
+  );
+
+  testWidgets('Mic permission denial shows honest inline error', (
+    WidgetTester tester,
+  ) async {
     final _FakeAudioCapture capture = _FakeAudioCapture()
       ..startError = const AudioCaptureException(
         'permission_denied',
@@ -101,10 +103,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: ChatScreen(
-          audioCaptureService: capture,
-          sttTransport: stt,
-        ),
+        home: ChatScreen(audioCaptureService: capture, sttTransport: stt),
       ),
     );
 

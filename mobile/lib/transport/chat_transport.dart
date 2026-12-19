@@ -741,7 +741,9 @@ class HttpChatTransport implements ChatTransport, SttTransport {
     }
     Uri uri = _endpoint('/v1/stt/transcriptions');
     if (language != null && language.trim().isNotEmpty) {
-      uri = uri.replace(queryParameters: <String, String>{'language': language.trim()});
+      uri = uri.replace(
+        queryParameters: <String, String>{'language': language.trim()},
+      );
     }
     try {
       final HttpClientRequest request = await _httpClient
