@@ -27,7 +27,10 @@ jobs:
             "docs/development.md"
             "docs/protocol.md"
             ".github/workflows/baseline.yml"
+            ".github/workflows/brain.yml"
             ".github/workflows/flutter.yml"
+            "brain/package.json"
+            "brain/src/server.mjs"
             "mobile/pubspec.yaml"
             "mobile/analysis_options.yaml"
             "mobile/lib/main.dart"
@@ -122,7 +125,17 @@ jobs:
                     ;;
                 esac
                 ;;
-              package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
+              package.json)
+                case "$file" in
+                  brain/package.json)
+                    ;;
+                  *)
+                    echo "Unexpected package.json outside brain/: $file"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
                 echo "Unexpected dependency or lockfile: $file"
                 failed=1
                 ;;

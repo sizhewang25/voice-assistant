@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../controllers/chat_controller.dart';
 import '../models/chat_models.dart';
 
-/// Shared minimal chat screen for the local, no-backend milestone.
+/// Shared minimal chat screen for offline and local loopback brain modes.
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, this.controller});
 
@@ -108,7 +108,12 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: <Widget>[
-          _ConnectionStatusBanner(status: state.connectionStatus),
+          _ConnectionStatusBanner(
+            status: state.connectionStatus,
+            hasTransport: _controller.hasTransport,
+            reconnectAttempt: state.reconnectAttempt,
+            lastErrorCode: state.lastError?.code,
+          ),
           if (state.lastError != null)
             _ErrorBanner(
               error: state.lastError!,
@@ -121,7 +126,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           Expanded(
             child: state.messages.isEmpty
-                ? const _EmptyConversationView()
+                ? _EmptyConversationView(hasTransport: _controller.hasTransport)
                 : ListView.builder(
                     key: const Key('message_list'),
                     controller: _scrollController,
@@ -148,9 +153,17 @@ class _ChatScreenState extends State<ChatScreen> {
 }
 
 class _ConnectionStatusBanner extends StatelessWidget {
-  const _ConnectionStatusBanner({required this.status});
+  const _ConnectionStatusBanner({
+    required this.status,
+    required this.hasTransport,
+    required this.reconnectAttempt,
+    required this.lastErrorCode,
+  });
 
   final ConnectionStatus status;
+  final bool hasTransport;
+  final int reconnectAttempt;
+  final String? lastErrorCode;
 
   @override
   Widget build(BuildContext context) {
@@ -166,7 +179,37 @@ class _ConnectionStatusBanner extends StatelessWidget {
       ConnectionStatus.notConfigured => (
         Icons.cloud_off_outlined,
         'Not configured (offline)',
-        'No backend server or model provider is configured.',
+        hasTransport
+            ? 'Local brain transport ready. Send a message to connect.'
+            : 'No backend server or model provider is configured.',
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
+      ),
+      ConnectionStatus.connecting => (
+        Icons.sync,
+        'Connecting to local brain',
+        'Opening session on loopback server.',
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
+      ),
+      ConnectionStatus.connected => (
+        Icons.cloud_done_outlined,
+        'Connected (local brain)',
+        'Session active on loopback server.',
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
+      ),
+      ConnectionStatus.streaming => (
+        Icons.stream,
+        'Streaming response',
+        'Receiving incremental assistant output.',
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
+      ),
+      ConnectionStatus.reconnecting => (
+        Icons.sync_problem,
+        'Reconnecting (attempt $reconnectAttempt)',
+        'Resuming from last received event.',
         colorScheme.secondaryContainer,
         colorScheme.onSecondaryContainer,
       ),
@@ -180,14 +223,27 @@ class _ConnectionStatusBanner extends StatelessWidget {
       ConnectionStatus.cancelled => (
         Icons.cancel_outlined,
         'Request cancelled',
-        'The pending action was cancelled locally.',
+        hasTransport
+            ? 'The active request was cancelled.'
+            : 'The pending action was cancelled locally.',
         colorScheme.secondaryContainer,
         colorScheme.onSecondaryContainer,
       ),
+      ConnectionStatus.offline => (
+        Icons.cloud_off_outlined,
+        'Local brain unavailable',
+        'Could not reach the local server.',
+        colorScheme.errorContainer,
+        colorScheme.onErrorContainer,
+      ),
       ConnectionStatus.error => (
         Icons.error_outline,
-        'Model provider not configured',
-        'Local-only mode. No backend request was sent.',
+        lastErrorCode == 'auth_not_configured' || !hasTransport
+            ? 'Model provider not configured'
+            : 'Request error',
+        hasTransport
+            ? 'See error details below.'
+            : 'Local-only mode. No backend request was sent.',
         colorScheme.errorContainer,
         colorScheme.onErrorContainer,
       ),
@@ -326,7 +382,9 @@ class _TruncationBanner extends StatelessWidget {
 }
 
 class _EmptyConversationView extends StatelessWidget {
-  const _EmptyConversationView();
+  const _EmptyConversationView({required this.hasTransport});
+
+  final bool hasTransport;
 
   @override
   Widget build(BuildContext context) {
@@ -351,9 +409,13 @@ class _EmptyConversationView extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              'Send a message to verify the local chat UI. No model provider '
-              'or backend server is configured, so sending displays an honest '
-              'error instead of a reply.',
+              hasTransport
+                  ? 'Send a message to start a session with the local brain '
+                        'server. If no model provider is configured on the '
+                        'server, an honest error is displayed.'
+                  : 'Send a message to verify the local chat UI. No model '
+                        'provider or backend server is configured, so sending '
+                        'displays an honest error instead of a reply.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium
                   ?.copyWith(color: colorScheme.onSurfaceVariant),
@@ -373,40 +435,61 @@ class _MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    final bool isAssistant = message.role == ChatRole.assistant;
+    final Color bg = isAssistant
+        ? colorScheme.secondaryContainer
+        : colorScheme.primaryContainer;
+    final Color fg = isAssistant
+        ? colorScheme.onSecondaryContainer
+        : colorScheme.onPrimaryContainer;
+    final String roleLabel;
+    if (isAssistant) {
+      roleLabel = message.isStreaming ? 'Assistant (streaming)' : 'Assistant';
+    } else {
+      roleLabel = message.isLocalOnly ? 'You (local only)' : 'You';
+    }
+    final String? statusLine;
+    if (message.errorCode == null) {
+      statusLine = null;
+    } else if (message.isLocalOnly) {
+      statusLine = 'Not sent • ${message.errorCode}';
+    } else if (isAssistant && message.errorCode == 'cancelled') {
+      statusLine = 'Incomplete (cancelled) • ${message.errorCode}';
+    } else {
+      statusLine = 'Error • ${message.errorCode}';
+    }
 
     return Align(
-      alignment: Alignment.centerRight,
+      alignment: isAssistant ? Alignment.centerLeft : Alignment.centerRight,
       child: Container(
         key: ValueKey<String>('message_${message.id}'),
         margin: const EdgeInsets.only(bottom: 12),
         padding: const EdgeInsets.all(12),
         constraints: const BoxConstraints(maxWidth: 420),
         decoration: BoxDecoration(
-          color: colorScheme.primaryContainer,
+          color: bg,
           borderRadius: BorderRadius.circular(12),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Text(
-              'You (local only)',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: colorScheme.onPrimaryContainer,
-                fontWeight: FontWeight.w600,
-              ),
+              roleLabel,
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: fg, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 4),
             Text(
               message.text,
               style: Theme.of(context).textTheme.bodyMedium
-                  ?.copyWith(color: colorScheme.onPrimaryContainer),
+                  ?.copyWith(color: fg),
             ),
-            if (message.errorCode != null) ...<Widget>[
+            if (statusLine != null) ...<Widget>[
               const SizedBox(height: 6),
               Text(
-                'Not sent • ${message.errorCode}',
+                statusLine,
                 style: Theme.of(context).textTheme.labelSmall
-                    ?.copyWith(color: colorScheme.onPrimaryContainer),
+                    ?.copyWith(color: fg),
               ),
             ],
           ],

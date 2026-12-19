@@ -5,18 +5,24 @@
 This branch/slice is stacked directly atop the **initial engineering baseline**:
 
 - **Base slice (engineering baseline):** repository documentation, `.gitignore`, `SECURITY.md`, planned brain server protocol ([docs/protocol.md](protocol.md)), and baseline CI.
-- **This slice (`mobile/` local chat UI):**
-  - Generated Flutter project at `mobile/` with `--platforms=android,ios`, Kotlin Android project (`mobile/android/`), Swift iOS project (`mobile/ios/`), org `org.voiceassistant`, package name `voice_assistant`, created with `--no-pub` (so `mobile/pubspec.lock` is not yet generated).
-  - Minimal shared Flutter chat UI in `mobile/lib/`:
-    - `mobile/lib/models/chat_models.dart`: immutable `ChatMessage`, `ChatError`, `ChatState`, `ChatRole` (only `user`), and `ConnectionStatus` (`notConfigured`, `pending`, `cancelled`, `error` — intentionally no `connected` or `streaming` states).
-    - `mobile/lib/controllers/chat_controller.dart`: injectable `ChatController` enforcing bounded non-empty input, bounded in-memory history (deterministic drop-oldest truncation), duplicate-submit guard while pending, idempotent cancellation, and honest `auth_not_configured` (`Model provider not configured`) error reporting.
-    - `mobile/lib/screens/chat_screen.dart`: shared Material 3 chat UI with visible connection status banner, dismissible error banner, truncation notice, message list, empty state, character-counted input, and Send/Cancel controls.
-    - `mobile/lib/main.dart`: `VoiceAssistantApp` entry point supporting optional `ChatController` injection for tests.
-  - Unit and widget tests in `mobile/test/chat_controller_test.dart` and `mobile/test/widget_test.dart`.
-  - Generated `mobile/android/` and `mobile/ios/` projects are preserved without custom native adaptation.
-  - **No backend / no model / no HTTP / no fake assistant replies / no audio / no tools.**
-  - **No IDE, Gradle, Xcode, CocoaPods, emulator, or Pixel device validation has been executed for this slice.**
-  - **Authoring boundary:** Only `flutter create ... --no-pub mobile` was executed when generating this slice; `pub get`, `analyze`, `test`, and builds were **not** run locally in this session and must be run via CI or locally as documented below.
+- **This slice (BRR-80 minimal brain server + Flutter real text transport):**
+  - Dependency-free Node 20 ESM `brain/` server with `node:test`:
+    - `brain/package.json`: minimal no-build manifest (`start` and `test` scripts).
+    - `brain/src/config.mjs`: loopback default `127.0.0.1:8080`, explicit `OLLAMA_BASE_URL` + `OLLAMA_MODEL` env requirement, TLS mandatory for remote providers (loopback HTTP allowed), and bounded limits.
+    - `brain/src/ollama_provider.mjs`: generic native Ollama `/api/chat` NDJSON streaming adapter with `AbortController` cancellation, deadline + idle timeouts (covering stalled headers/body), and sanitized errors. Unconfigured default returns explicit `auth_not_configured`.
+    - `brain/src/store.mjs`: random opaque session IDs, TTL/max-session eviction, immutable user/assistant messages committed only on successful completion, session-global monotonic `event_id`, bounded replay buffer per turn, `turn_id` idempotency and `409` conflict checks, and cancellation isolation.
+    - `brain/src/http_server.mjs` and `brain/src/server.mjs`: exact HTTP API documented in [docs/protocol.md](protocol.md), strict cursor validation, body cap, HTTP timeouts, SSE reconnect without cancelling upstream, and snapshot recovery.
+    - `brain/test/config_and_ollama.test.mjs` and `brain/test/server_and_protocol.test.mjs`: unit and protocol tests (deterministic providers injected strictly in tests).
+  - Dependency-free Flutter real text transport in `mobile/`:
+    - `mobile/lib/transport/sse_parser.dart`: incremental bounded SSE frame parser.
+    - `mobile/lib/transport/chat_transport.dart`: `dart:io` `HttpClient` transport targeting only the brain server (default `http://127.0.0.1:8080`), loopback-only HTTP validation, `Last-Event-ID` reconnect, cancel, snapshot recovery, and explicit offline errors.
+    - `mobile/lib/models/chat_models.dart`, `mobile/lib/controllers/chat_controller.dart`, `mobile/lib/screens/chat_screen.dart`, `mobile/lib/main.dart`: assistant role, real connection/stream/error states, incremental delta append, event deduplication, bounded exponential reconnect, snapshot resync, cancellation isolation, and opt-in `--dart-define=BRAIN_ENABLED=true` / `BRAIN_BASE_URL=...` (default remains explicit offline mode).
+    - `mobile/android/app/src/debug/AndroidManifest.xml` and `mobile/android/app/src/debug/res/xml/network_security_config.xml`: debug-only loopback cleartext config for USB `adb reverse` testing; release builds remain unchanged.
+    - Tests retained and extended with `mobile/test/sse_parser_test.dart`, `mobile/test/http_transport_test.dart`, and `mobile/test/chat_transport_controller_test.dart`.
+  - **Authorization and topology status:**
+    - **No further live inference is permitted pending a separate topology decision.** The generic Ollama `/api/chat` adapter remains configurable via explicit env vars with no private hosts committed.
+    - **No real Pixel acceptance test has been executed yet.**
+    - **Authoring boundary:** All edits in this BRR-80 slice were written via file tools only; shell tests (`node --test`, `pub get`, `dart format`, `flutter analyze`, `flutter test`, and device builds) must be run by the coordinator / CI.
 
 ## Branch and PR Workflow
 
@@ -43,7 +49,10 @@ required=(
   "docs/development.md"
   "docs/protocol.md"
   ".github/workflows/baseline.yml"
+  ".github/workflows/brain.yml"
   ".github/workflows/flutter.yml"
+  "brain/package.json"
+  "brain/src/server.mjs"
   "mobile/pubspec.yaml"
   "mobile/analysis_options.yaml"
   "mobile/lib/main.dart"
@@ -110,7 +119,7 @@ exit "$failed"
 
 ### 3. Secret, build, dependency, and lockfile policy
 
-`mobile/pubspec.yaml` and `mobile/pubspec.lock` are intentionally permitted. Any other dependency manifest or lockfile, forbidden build directory, binary artifact, or secret file fails the check.
+`mobile/pubspec.yaml`, `mobile/pubspec.lock`, and `brain/package.json` are intentionally permitted. Any other dependency manifest or lockfile, forbidden build directory, binary artifact, or secret file fails the check.
 
 ```bash
 bash -euo pipefail -c '
@@ -144,7 +153,17 @@ while IFS= read -r -d "" file; do
           ;;
       esac
       ;;
-    package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
+    package.json)
+      case "$file" in
+        brain/package.json)
+          ;;
+        *)
+          echo "Unexpected package.json outside brain/: $file"
+          failed=1
+          ;;
+      esac
+      ;;
+    package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
       echo "Unexpected dependency or lockfile: $file"
       failed=1
       ;;
@@ -157,6 +176,7 @@ exit "$failed"
 ## CI Workflows
 
 - [.github/workflows/baseline.yml](../.github/workflows/baseline.yml) runs on `pull_request` and `push` with `permissions: contents: read` and SHA-pinned `actions/checkout`.
+- [.github/workflows/brain.yml](../.github/workflows/brain.yml) runs on `pull_request` and `push` with `permissions: contents: read`, SHA-pinned `actions/checkout`, ensures Node 20, and runs `node --test brain/test/*.test.mjs`.
 - [.github/workflows/flutter.yml](../.github/workflows/flutter.yml) runs on `pull_request` and `push` with `permissions: contents: read`, SHA-pinned `actions/checkout`, official `git clone --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git`, exact commit assertion `493b58a7f990b9f69491a0116208c713946ece77`, then `pub get`, `analyze`, and `test` inside `mobile/`.
 
 ## Flutter SDK Setup
@@ -184,7 +204,41 @@ bin/flutter --version
 
 `git rev-parse HEAD` must output `493b58a7f990b9f69491a0116208c713946ece77`, and `bin/flutter --version` should report Flutter `3.50.3` and Dart `3.14.3`.
 
-## Run, Test, and Build Instructions (Not Executed in This Session)
+## Run, Test, and Build Instructions
+
+### Brain server (`brain/`, Node 20 ESM, no build step)
+
+Run tests from repository root (matches CI):
+
+```bash
+node --test brain/test/*.test.mjs
+```
+
+Or via `brain/package.json`:
+
+```bash
+cd brain
+npm test
+```
+
+Start in default unconfigured mode (`http://127.0.0.1:8080`, returns explicit `auth_not_configured`):
+
+```bash
+cd brain
+npm start
+# or directly: node src/server.mjs
+```
+
+The server enforces a global `maxConcurrentTurns` cap defaulting to `1` (no queue; rejects additional unique turns before side effects with retryable `429 rate_limited`, while idempotent same-turn retries still succeed). Active slots are released on completion, error, cancellation, and session expiry/eviction. Only explicit startup env `MAX_CONCURRENT_TURNS` may override it within the capped safe range `1..4`.
+
+No further live inference is permitted pending a separate topology decision. The generic Ollama adapter remains explicitly configurable only via server env vars (`https://` mandatory for remote hosts; `http://` allowed only for loopback):
+
+```bash
+cd brain
+OLLAMA_BASE_URL=http://127.0.0.1:11434 OLLAMA_MODEL=<authorized-model> node src/server.mjs
+```
+
+### Flutter client (`mobile/`)
 
 Replace `<tooling-dir>` with your tooling directory outside the home directory. Run commands from `mobile/`:
 
@@ -216,7 +270,9 @@ cd mobile
 <tooling-dir>/flutter/bin/flutter build ios --simulator --no-codesign
 ```
 
-### Run on a device or simulator (not yet validated)
+### Run on a device or simulator (no real Pixel acceptance yet)
+
+Default offline mode (no backend contacted, sends fail visibly with `auth_not_configured`):
 
 ```bash
 cd mobile
@@ -224,7 +280,16 @@ cd mobile
 <tooling-dir>/flutter/bin/flutter run
 ```
 
-When run today, the app starts in **Not configured (offline)** mode. Sending a valid local message appends it to bounded in-memory history and visibly displays `Model provider not configured` (`auth_not_configured`). No backend server is contacted and no assistant reply is generated.
+Loopback brain server mode over USB (`adb reverse` required for physical Pixel; Android cleartext for `127.0.0.1`/`localhost` is enabled in debug builds only):
+
+```bash
+adb devices
+adb reverse tcp:8080 tcp:8080
+cd mobile
+<tooling-dir>/flutter/bin/flutter run --dart-define=BRAIN_ENABLED=true
+```
+
+You can optionally pass `--dart-define=BRAIN_BASE_URL=http://127.0.0.1:8080` (plain `http://` is rejected for non-loopback hosts). User model provider authorization is still pending, so running against an unconfigured brain server displays explicit `auth_not_configured` errors instead of fabricated replies.
 
 ### Known Toolchain Notes
 
@@ -232,16 +297,11 @@ When run today, the app starts in **Not configured (offline)** mode. Sending a v
 - **Prior `flutter doctor` snapshot (from baseline setup, not re-run here):** Pixel 6 Pro (Android 14, API 34) reachable; Android SDK `cmdline-tools` missing and licenses unknown; Xcode installed and CocoaPods missing.
 - **IDE and device validation boundary:** Neither Android Studio Gradle sync, Xcode build/signing, nor Pixel/iOS runtime validation has been executed for this slice.
 
-## Future Backend and Pixel Integration (Not Yet Implemented)
+## Next Steps (Provider Authorization Pending)
 
-1. Implement the minimal brain server bound to `localhost` (`127.0.0.1`) per [docs/protocol.md](protocol.md).
-2. Forward the port over USB for physical Pixel testing:
-   ```bash
-   adb devices
-   adb reverse tcp:<port> tcp:<port>
-   ```
-3. Wire an authorized server-side model provider (programming OAuth is **not** chat API authorization, and no desktop/CLI chat tools may be used).
-4. Validate multi-turn bounded history, incremental streaming, cancellation, reconnect deduplication, and visible error handling before beginning voice work.
+1. Obtain explicit user authorization before configuring `OLLAMA_BASE_URL` and `OLLAMA_MODEL` on the brain server (programming OAuth is **not** chat API authorization, and no desktop/CLI chat tools may be used).
+2. Run Node 20 tests (`node --test brain/test/*.test.mjs`) and Flutter checks (`pub get`, `dart format`, `flutter analyze`, `flutter test`).
+3. Complete physical Pixel USB acceptance testing via `adb reverse tcp:8080 tcp:8080` and `--dart-define=BRAIN_ENABLED=true` covering streaming, cancellation, reconnect deduplication, snapshot recovery, and visible errors before starting voice work.
 
 ## Provenance
 

@@ -1,7 +1,7 @@
 # voice-assistant
 
-> **Status: Local Flutter chat UI slice stacked atop engineering baseline (no backend or model yet).**
-> This repository contains the engineering baseline documentation/hygiene plus the scaffolded `mobile/` Flutter project (generated Android Kotlin and iOS Swift native projects and a minimal offline chat UI with unit/widget tests). There is **no brain server, no HTTP client, no live model integration, no fake assistant replies, no audio/voice, and no tools yet**.
+> **Status: BRR-80 minimal Node 20 brain server (`brain/`) and Flutter real text transport (`mobile/`) implemented. No further live inference is permitted pending a separate topology decision, and no real Pixel acceptance test has been run yet.**
+> Without explicit `OLLAMA_BASE_URL` and `OLLAMA_MODEL` environment variables on `brain/`, requests fail visibly with `auth_not_configured`. The server defaults to global `maxConcurrentTurns: 1` (no queue, retryable `429 rate_limited` when busy). No desktop/CLI chat tools, provider credentials in the app, or voice features exist.
 
 ## Overview
 
@@ -11,7 +11,7 @@ Delivery order:
 
 1. **Engineering baseline (base slice):** documentation, `.gitignore`, `SECURITY.md`, planned protocol contract, and baseline CI.
 2. **Local Flutter chat UI (this stacked slice):** `mobile/` scaffold (`android/` Kotlin, `ios/` Swift), immutable message/state models, injectable `ChatController`, shared chat screen with honest `Model provider not configured` (`auth_not_configured`) error handling, controller/widget tests, updated baseline CI, and pinned Flutter CI.
-3. **Text-first brain server and Pixel integration (future slice):** local `127.0.0.1` backend mediating authorized model requests via the contract in [docs/protocol.md](docs/protocol.md).
+3. **BRR-80 minimal brain server and Flutter text transport (current slice):** dependency-free Node 20 ESM `brain/` server (`127.0.0.1:8080`) with generic native Ollama `/api/chat` NDJSON adapter (unconfigured by default), bounded sessions/history/replay, SSE reconnect and snapshot recovery, and `dart:io` Flutter transport with debug-only Android loopback cleartext. Model provider authorization is pending; no real Pixel acceptance yet.
 4. **Voice later:** audio capture/playback added only after text-first streaming, cancellation, reconnect deduplication, and error handling work reliably.
 
 ## Current Constraints and Authorization Status
@@ -39,9 +39,11 @@ Delivery order:
 | [.gitignore](.gitignore) | Ignore rules for secrets, Flutter/Dart, Android/Kotlin, iOS/Swift, and IDE/OS artifacts. |
 | [SECURITY.md](SECURITY.md) | Security expectations, credential boundaries, and reporting guidance. |
 | [docs/development.md](docs/development.md) | PR workflow, baseline and Flutter CI details, SDK setup, and precise run/build/test commands. |
-| [docs/protocol.md](docs/protocol.md) | Planned minimal brain server protocol contract (not yet implemented). |
-| [mobile/](mobile/) | Flutter app scaffold (`lib/`, `test/`, generated `android/` Kotlin and `ios/` Swift projects). |
-| [.github/workflows/baseline.yml](.github/workflows/baseline.yml) | Baseline CI validating required files, scoped whitespace/newline hygiene, and secret/build/lockfile policy. |
+| [docs/protocol.md](docs/protocol.md) | Implemented BRR-80 brain server HTTP/SSE protocol, bounds, and error codes. |
+| [brain/](brain/) | Dependency-free Node 20 ESM minimal brain server (`package.json`, `src/`, `test/`). |
+| [mobile/](mobile/) | Flutter app (`lib/` with `dart:io` transport & UI, `test/`, preserved `android/` and `ios/` projects). |
+| [.github/workflows/baseline.yml](.github/workflows/baseline.yml) | Baseline CI validating required files, scoped whitespace/newline hygiene, and secret/build/lockfile policy (allows `brain/package.json`). |
+| [.github/workflows/brain.yml](.github/workflows/brain.yml) | Brain CI running `node --test brain/test/*.test.mjs` on Node 20. |
 | [.github/workflows/flutter.yml](.github/workflows/flutter.yml) | Flutter CI cloning pinned tag `3.50.3`, asserting commit `493b58a7f990b9f69491a0116208c713946ece77`, and running `pub get`, `analyze`, and `test`. |
 
 ## Contribution Workflow

@@ -1,0 +1,14 @@
+{
+  "name": "voice-assistant-brain",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal dependency-free Node 20 ESM brain server for voice-assistant.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
