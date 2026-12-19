@@ -1,0 +1,100 @@
+name: Baseline Validation
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    steps:
+      # Verify/update the pinned commit SHA during PR review (authored without network access).
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify required baseline files
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            "LICENSE"
+            "README.md"
+            ".gitignore"
+            "SECURITY.md"
+            "docs/development.md"
+            "docs/protocol.md"
+            ".github/workflows/baseline.yml"
+          )
+          failed=0
+          for file in "${required[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "Missing or empty required baseline file: $file"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Check whitespace, line endings, tabs, and trailing newlines
+        shell: bash
+        run: |
+          set -euo pipefail
+          cr="$(printf '\r')"
+          tab="$(printf '\t')"
+          failed=0
+          while IFS= read -r -d '' file; do
+            if [ ! -f "$file" ]; then
+              continue
+            fi
+            if grep -n '[[:blank:]]$' "$file"; then
+              echo "Trailing whitespace found in: $file"
+              failed=1
+            fi
+            if LC_ALL=C grep -n "$cr" "$file"; then
+              echo "CRLF line ending found in: $file"
+              failed=1
+            fi
+            if grep -n "$tab" "$file"; then
+              echo "Tab character found in: $file"
+              failed=1
+            fi
+            if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
+              echo "Missing trailing newline in: $file"
+              failed=1
+            fi
+          done < <(git ls-files -z)
+          exit "$failed"
+
+      - name: Check for committed secret, build, dependency, and lock files
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          while IFS= read -r -d '' file; do
+            base="${file##*/}"
+            case "$file" in
+              build/*|*/build/*|.dart_tool/*|*/.dart_tool/*|.gradle/*|*/.gradle/*|ios/Pods/*|*/ios/Pods/*|DerivedData/*|*/DerivedData/*)
+                echo "Forbidden build path tracked: $file"
+                failed=1
+                ;;
+            esac
+            case "$base" in
+              .env|.env.*)
+                if [ "$base" != ".env.example" ]; then
+                  echo "Forbidden env file tracked: $file"
+                  failed=1
+                fi
+                ;;
+              *.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|key.properties|local.properties|google-services.json|GoogleService-Info.plist|*credentials*.json|*secret*.json|*.auth.json|oauth*.json|*.apk|*.aab|*.ipa|*.dSYM.zip)
+                echo "Forbidden secret or build file tracked: $file"
+                failed=1
+                ;;
+              pubspec.yaml|pubspec.lock|package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
+                echo "Unexpected dependency or lockfile in baseline: $file"
+                failed=1
+                ;;
+            esac
+          done < <(git ls-files -z)
+          exit "$failed"
