@@ -1,0 +1,58 @@
+name: Flutter Validation
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Reuse the repository's SHA-pinned checkout action.
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install pinned Flutter SDK 3.50.3 and assert commit
+        run: |
+          set -euo pipefail
+          sdk_dir="$RUNNER_TEMP/flutter-sdk"
+          expected_commit="493b58a7f990b9f69491a0116208c713946ece77"
+          git clone --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git "$sdk_dir"
+          actual_commit="$(git -C "$sdk_dir" rev-parse HEAD)"
+          if [ "$actual_commit" != "$expected_commit" ]; then
+            echo "Unexpected Flutter SDK commit: $actual_commit (expected $expected_commit)"
+            exit 1
+          fi
+          "$sdk_dir/bin/flutter" --version
+          echo "FLUTTER_BIN=$sdk_dir/bin/flutter" >> "$GITHUB_ENV"
+          echo "DART_BIN=$sdk_dir/bin/dart" >> "$GITHUB_ENV"
+
+      - name: Install Flutter packages
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          "$FLUTTER_BIN" pub get
+
+      - name: Check Dart formatting
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          "$DART_BIN" format --output=none --set-exit-if-changed lib test
+
+      - name: Analyze Flutter project
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          "$FLUTTER_BIN" analyze
+
+      - name: Run Flutter unit and widget tests
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          "$FLUTTER_BIN" test
