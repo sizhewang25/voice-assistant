@@ -2,7 +2,7 @@
 
 ## Current Scope
 
-This repository currently holds the engineering baseline plus the offline `mobile/` Flutter chat UI slice (generated Android Kotlin and iOS Swift projects, immutable local state, and unit/widget tests). No brain server code, HTTP client, live model provider, audio/voice pipeline, tools, or provider credentials exist yet.
+This repository contains the BRR-80 minimal Node 20 ESM `brain/` server (unconfigured by default, global `maxConcurrentTurns: 1` with no queue and capped `MAX_CONCURRENT_TURNS` range `1..4`) and the `mobile/` Flutter client with dependency-free `dart:io` loopback transport. No further live inference is permitted pending a separate topology decision; no audio/voice pipeline, tools, or provider credentials exist.
 
 ## Credential and Authorization Boundaries
 
@@ -14,8 +14,10 @@ This repository currently holds the engineering baseline plus the offline `mobil
 
 ## Transport and Local Development Defaults
 
-- The future brain server must bind to `localhost` (`127.0.0.1`) by default.
-- For physical Pixel testing during development, forward traffic over USB with `adb reverse` rather than binding the server to `0.0.0.0` or exposing it on a shared LAN.
+- The brain server binds to `127.0.0.1:8080` by default.
+- Upstream remote `OLLAMA_BASE_URL` values require TLS (`https://`). Plain `http://` is permitted strictly for loopback hosts (`localhost`, `127.0.0.1`, `::1`).
+- For physical Pixel testing during development, forward traffic over USB with `adb reverse tcp:8080 tcp:8080` rather than binding the server to `0.0.0.0` or exposing it on a shared LAN.
+- Android loopback cleartext (`127.0.0.1` and `localhost`) is enabled strictly in debug builds via `mobile/android/app/src/debug/res/xml/network_security_config.xml`; release builds do not broadly enable insecure transport.
 - Any future non-local deployment is outside the current baseline and must define TLS, authentication, authorization, request size limits, and rate limiting before use.
 
 ## Runtime Safety Expectations
@@ -31,7 +33,8 @@ As implemented locally in `mobile/` and planned server-side in [docs/protocol.md
 - [.github/workflows/baseline.yml](.github/workflows/baseline.yml) and [.github/workflows/flutter.yml](.github/workflows/flutter.yml) run with read-only permissions (`contents: read`).
 - External GitHub Actions must be pinned to full commit SHAs. Maintainers should verify and update pinned SHAs through pull requests.
 - Flutter CI installs Flutter directly from the official git repository tag `3.50.3` and asserts exact commit `493b58a7f990b9f69491a0116208c713946ece77` before running `pub get`, `analyze`, and `test`.
-- Baseline CI checks required files, scoped whitespace/newline hygiene (excluding binary and tool-managed native project assets), forbidden secret/build artifacts, and only permits `mobile/pubspec.yaml` and `mobile/pubspec.lock`.
+- Baseline CI checks required files, scoped whitespace/newline hygiene (excluding binary and tool-managed native project assets), forbidden secret/build artifacts, and only permits `mobile/pubspec.yaml`, `mobile/pubspec.lock`, and `brain/package.json`.
+- Brain CI ([.github/workflows/brain.yml](.github/workflows/brain.yml)) runs `node --test brain/test/*.test.mjs` on Node 20.
 
 ## Reporting a Vulnerability
 

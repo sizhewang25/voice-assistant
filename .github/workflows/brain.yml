@@ -1,0 +1,52 @@
+name: Brain Server Validation
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  brain:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Reuse the repository's SHA-pinned checkout action.
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Ensure Node 20 runtime
+        run: |
+          set -euo pipefail
+          if command -v node >/dev/null 2>&1; then
+            major="$(node -p 'process.versions.node.split(".")[0]')"
+            if [ "$major" = "20" ]; then
+              node --version
+              exit 0
+            fi
+          fi
+          # Verify/pin tarball SHA256 during PR review (authored without network access).
+          node_version="v20.18.1"
+          archive="node-${node_version}-linux-x64.tar.xz"
+          dist_url="https://nodejs.org/dist/${node_version}"
+          tmp_dir="$RUNNER_TEMP/node-20"
+          mkdir -p "$tmp_dir"
+          curl -fsSL "${dist_url}/${archive}" -o "${tmp_dir}/${archive}"
+          curl -fsSL "${dist_url}/SHASUMS256.txt" -o "${tmp_dir}/SHASUMS256.txt"
+          (
+            cd "$tmp_dir"
+            grep "  ${archive}$" SHASUMS256.txt | sha256sum -c -
+          )
+          tar -xJf "${tmp_dir}/${archive}" -C "$tmp_dir"
+          node_bin_dir="${tmp_dir}/node-${node_version}-linux-x64/bin"
+          echo "$node_bin_dir" >> "$GITHUB_PATH"
+          "${node_bin_dir}/node" --version
+
+      - name: Run brain unit and protocol tests
+        run: |
+          set -euo pipefail
+          node --version
+          node --test brain/test/*.test.mjs
