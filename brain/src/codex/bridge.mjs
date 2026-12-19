@@ -1093,6 +1093,17 @@ export function createCodexStdioBridge({
     }
   };
 
+  const deleteSessionRecords = (sessionId, session) => {
+    sessions.delete(sessionId);
+    threadToSession.delete(session.threadId);
+    earlyBuffers.delete(session.threadId);
+    for (const turn of session.turns.values()) {
+      if (turn.nativeTurnId) {
+        turnByNativeKey.delete(turnKey(session.threadId, turn.nativeTurnId));
+      }
+    }
+  };
+
   const evictIdleSessionIfFull = () => {
     while (sessions.size + pendingSessionStarts.size >= effectiveLimits.maxSessions) {
       let victimId = null;
@@ -1116,14 +1127,7 @@ export function createCodexStdioBridge({
         );
       }
       const victim = sessions.get(victimId);
-      sessions.delete(victimId);
-      threadToSession.delete(victim.threadId);
-      earlyBuffers.delete(victim.threadId);
-      for (const turn of victim.turns.values()) {
-        if (turn.nativeTurnId) {
-          turnByNativeKey.delete(turnKey(victim.threadId, turn.nativeTurnId));
-        }
-      }
+      deleteSessionRecords(victimId, victim);
     }
   };
 
@@ -1574,6 +1578,7 @@ export function createCodexStdioBridge({
         }
 
         if (outcome.kind === 'ack_error') {
+          session.threadUncertain = true;
           return Object.freeze({
             session_id: session.id,
             turn_id: turn.id,
@@ -1591,6 +1596,7 @@ export function createCodexStdioBridge({
           });
         }
 
+        session.threadUncertain = true;
         return Object.freeze({
           session_id: session.id,
           turn_id: turn.id,
@@ -2051,6 +2057,65 @@ export function createCodexStdioBridge({
         throw new BrainError('turn_not_found', 'Turn was not found in this session.', 404, false);
       }
       return buildTurnSummary(session, turn);
+    },
+
+    hasActiveOrUncertainOccupancy() {
+      let activeSessions = 0;
+      let uncertainSessions = 0;
+      for (const session of sessions.values()) {
+        if (session.activeTurnId !== null) {
+          activeSessions += 1;
+        }
+        if (session.threadUncertain) {
+          uncertainSessions += 1;
+        }
+      }
+      const pendingStarts = pendingSessionStarts.size;
+      return Object.freeze({
+        occupied: activeSessions > 0 || uncertainSessions > 0 || pendingStarts > 0,
+        active_sessions: activeSessions,
+        uncertain_sessions: uncertainSessions,
+        pending_starts: pendingStarts,
+      });
+    },
+
+    releaseSession(sessionId) {
+      if (!isValidClientId(sessionId)) {
+        return Object.freeze({ released: false, reason: 'invalid_session_id' });
+      }
+      if (pendingSessionStarts.has(sessionId)) {
+        return Object.freeze({ released: false, reason: 'pending' });
+      }
+      const session = sessions.get(sessionId);
+      if (!session) {
+        return Object.freeze({ released: false, reason: 'not_found' });
+      }
+      if (session.activeTurnId !== null) {
+        return Object.freeze({ released: false, reason: 'active_turn' });
+      }
+      if (session.threadUncertain) {
+        return Object.freeze({ released: false, reason: 'uncertain' });
+      }
+      deleteSessionRecords(sessionId, session);
+      return Object.freeze({ released: true, reason: 'released' });
+    },
+
+    pruneIdleSessions(maxIdleMs) {
+      assertPositiveInt(maxIdleMs, 'maxIdleMs', 365 * 24 * 60 * 60 * 1000);
+      const now = clock();
+      let releasedCount = 0;
+      for (const [id, candidate] of Array.from(sessions.entries())) {
+        if (
+          candidate.activeTurnId === null &&
+          !candidate.threadUncertain &&
+          !pendingSessionStarts.has(id) &&
+          now - candidate.lastAccessAt >= maxIdleMs
+        ) {
+          deleteSessionRecords(id, candidate);
+          releasedCount += 1;
+        }
+      }
+      return releasedCount;
     },
 
     dispose() {

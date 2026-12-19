@@ -14,6 +14,7 @@ const ALLOWED_OUTCOMES = new Set([
   'timeout_total',
   'upstream_error',
   'auth_not_configured',
+  'codex_runtime_unverified',
   'internal_error',
 ]);
 

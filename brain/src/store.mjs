@@ -189,6 +189,13 @@ export class SessionStore {
       }
     }
     this.sessions.delete(sessionId);
+    if (typeof this.provider.releaseSession === 'function') {
+      try {
+        this.provider.releaseSession(sessionId, reason);
+      } catch {
+        // Provider session cleanup hooks must never break store eviction.
+      }
+    }
   }
 
   _evictIfFull() {
@@ -543,7 +550,10 @@ export class SessionStore {
     this._emitEvent(session, turn, 'turn.started', {});
 
     if (!this.provider.configured) {
-      this._failTurnRecord(session, turn, createUnconfiguredProviderError());
+      const unavailableErr = typeof this.provider.getUnavailableError === 'function'
+        ? this.provider.getUnavailableError()
+        : createUnconfiguredProviderError();
+      this._failTurnRecord(session, turn, unavailableErr);
       return {
         duplicate: false,
         turn: this._turnSummary(session, turn),
@@ -568,6 +578,9 @@ export class SessionStore {
           truncated: context.truncated,
           droppedMessages: context.droppedMessages,
         },
+        sessionId: session.id,
+        turnId: turn.id,
+        currentText: turn.userText,
         signal: turn.abortController.signal,
         onTelemetry: (telemetry) => {
           turn.telemetry = sanitizeTelemetry(telemetry);
@@ -669,11 +682,16 @@ export class SessionStore {
     let fallbackOutcome = 'internal_error';
     if (publicError.code === 'auth_not_configured') {
       fallbackOutcome = 'auth_not_configured';
+    } else if (publicError.code === 'codex_runtime_unverified') {
+      fallbackOutcome = 'codex_runtime_unverified';
     } else if (publicError.code === 'output_limit_exceeded') {
       fallbackOutcome = 'output_limit_exceeded';
     } else if (publicError.code === 'empty_output') {
       fallbackOutcome = 'empty_output';
-    } else if (publicError.code === 'provider_unavailable') {
+    } else if (
+      publicError.code === 'provider_unavailable' ||
+      publicError.code === 'rate_limited'
+    ) {
       fallbackOutcome = turn.telemetry?.outcome ?? 'upstream_error';
     }
 

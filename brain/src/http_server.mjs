@@ -505,6 +505,27 @@ export function createBrainServer({
           server.closeAllConnections();
         }
       });
+      if (typeof provider.close === 'function') {
+        const closeTimeoutMs = effectiveLimits.providerCloseTimeoutMs;
+        let timer = null;
+        try {
+          await Promise.race([
+            Promise.resolve(provider.close()),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, closeTimeoutMs);
+              if (typeof timer.unref === 'function') {
+                timer.unref();
+              }
+            }),
+          ]);
+        } catch {
+          // Provider close failures must not prevent bounded server shutdown.
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
+      }
     },
   };
 }

@@ -170,7 +170,7 @@ Sanitized per-turn `telemetry` (included in terminal SSE events, turn snapshots,
 - `counts`: `{ raw_bytes, thinking_chars, visible_chars, prompt_eval_count, eval_count }` (`thinking_chars` count only; thinking text is never stored, emitted, or logged)
 - `durations_ns`: `{ total, load, prompt_eval, eval }`
 - `done_reason`: sanitized string or `null`
-- `outcome`: bounded outcome tag (`completed`, `cancelled`, `output_limit_exceeded`, `empty_output`, `timeout_headers`, `timeout_first_visible`, `timeout_idle`, `timeout_total`, `upstream_error`, `auth_not_configured`, `internal_error`)
+- `outcome`: bounded outcome tag (`completed`, `cancelled`, `output_limit_exceeded`, `empty_output`, `timeout_headers`, `timeout_first_visible`, `timeout_idle`, `timeout_total`, `upstream_error`, `auth_not_configured`, `codex_runtime_unverified`, `internal_error`)
 - `socket`: `{ aborted, destroyed }`
 
 No prompt text, assistant text, thinking text, private URL, headers, or authentication details are emitted in logs or telemetry. No real 10-round acceptance claim is made for these budgets; prior serial Pixel rounds 1-8 worked and round 9 hit the 60s total deadline.
@@ -215,7 +215,9 @@ Normalized error payload:
 }
 ```
 
-Codes: `auth_not_configured`, `invalid_config`, `invalid_request`, `session_not_found`, `turn_not_found`, `turn_conflict`, `history_limit_exceeded`, `output_limit_exceeded`, `empty_output`, `replay_window_expired`, `rate_limited`, `provider_unavailable`, `method_not_allowed`, `not_found`, `internal_error`.
+Codes: `auth_not_configured`, `codex_runtime_unverified`, `invalid_config`, `invalid_request`, `session_not_found`, `turn_not_found`, `turn_conflict`, `history_limit_exceeded`, `output_limit_exceeded`, `empty_output`, `replay_window_expired`, `rate_limited`, `provider_unavailable`, `method_not_allowed`, `not_found`, `internal_error`.
+
+For optional server-side `BRAIN_PROVIDER=codex` selection (which remains fail-closed with `codex_runtime_unverified` and never enables real inference from environment variables alone), see [docs/codex_supervisor.md](codex_supervisor.md).
 
 Client-only transport codes in `mobile/`: `backend_unavailable`, `invalid_stream`, `invalid_response`, `cancellation_unknown`.
 

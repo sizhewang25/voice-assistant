@@ -25,6 +25,20 @@ export function createUnconfiguredProviderError() {
   );
 }
 
+export function createCodexRuntimeUnverifiedError(
+  message = 'Codex app-server runtime isolation is not verified; refusing to launch.',
+  reason = 'runtime_policy_unverified',
+) {
+  const err = new BrainError(
+    'codex_runtime_unverified',
+    message,
+    503,
+    false,
+  );
+  err.reason = reason;
+  return err;
+}
+
 export function toPublicError(error) {
   if (error instanceof BrainError) {
     return {

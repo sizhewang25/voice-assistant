@@ -1,8 +1,13 @@
+import {
+  validateCodexBinaryPath,
+  validateCodexBinarySha256,
+} from './codex/supervisor.mjs';
 import { BrainError } from './errors.mjs';
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 8080;
 export const MAX_CONCURRENT_TURNS_CEILING = 4;
+export const SUPPORTED_PROVIDER_MODES = Object.freeze(['ollama', 'codex']);
 
 export const DEFAULT_UPSTREAM_THINK = false;
 export const DEFAULT_UPSTREAM_NUM_PREDICT = 128;
@@ -38,6 +43,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   serverRequestTimeoutMs: 30 * 1000,
   serverKeepAliveTimeoutMs: 5 * 1000,
   sseKeepaliveIntervalMs: 15 * 1000,
+  providerCloseTimeoutMs: 10 * 1000,
 });
 
 export function isLoopbackHost(hostname) {
@@ -263,16 +269,65 @@ export function loadConfig(env = process.env) {
 
   const ollamaBaseUrl = rawBaseUrl ? parseProviderBaseUrl(rawBaseUrl) : null;
   const ollamaModel = rawModel ? validateModelName(rawModel) : null;
-  const providerConfigured = Boolean(ollamaBaseUrl && ollamaModel);
+
+  const rawProvider = typeof env.BRAIN_PROVIDER === 'string'
+    ? env.BRAIN_PROVIDER.trim().toLowerCase()
+    : '';
+  if (rawProvider !== '' && !SUPPORTED_PROVIDER_MODES.includes(rawProvider)) {
+    throw new BrainError(
+      'invalid_config',
+      'BRAIN_PROVIDER must be "ollama" or "codex" when set.',
+      500,
+      false,
+    );
+  }
+
+  const rawCodexBinaryPath = typeof env.CODEX_BINARY_PATH === 'string'
+    ? env.CODEX_BINARY_PATH.trim()
+    : '';
+  const rawCodexBinarySha256 = typeof env.CODEX_BINARY_SHA256 === 'string'
+    ? env.CODEX_BINARY_SHA256.trim()
+    : '';
+
+  const codexBinaryPath = rawCodexBinaryPath
+    ? validateCodexBinaryPath(rawCodexBinaryPath)
+    : null;
+  const codexBinarySha256 = rawCodexBinarySha256
+    ? validateCodexBinarySha256(rawCodexBinarySha256)
+    : null;
+
+  let providerMode = 'unconfigured';
+  if (rawProvider === 'codex') {
+    providerMode = 'codex';
+  } else if (rawProvider === 'ollama') {
+    if (!ollamaBaseUrl || !ollamaModel) {
+      throw new BrainError(
+        'invalid_config',
+        'BRAIN_PROVIDER="ollama" requires both OLLAMA_BASE_URL and OLLAMA_MODEL.',
+        500,
+        false,
+      );
+    }
+    providerMode = 'ollama';
+  } else if (ollamaBaseUrl && ollamaModel) {
+    providerMode = 'ollama';
+  }
+
+  // Codex runtime verification cannot be satisfied by environment variables alone;
+  // only Ollama can report providerConfigured=true from env configuration.
+  const providerConfigured = providerMode === 'ollama';
 
   return Object.freeze({
     host,
     port,
+    providerMode,
     ollamaBaseUrl,
     ollamaModel,
     ollamaThink,
     ollamaNumPredict,
     ollamaNumCtx,
+    codexBinaryPath,
+    codexBinarySha256,
     providerConfigured,
     limits: Object.freeze({
       ...DEFAULT_LIMITS,
