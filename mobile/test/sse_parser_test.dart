@@ -60,5 +60,47 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('rejects repeated empty data lines and resets on terminator', () {
+      final SseParser parser = SseParser(maxBufferBytes: 8);
+      for (int i = 0; i < 4; i += 1) {
+        expect(parser.addChunk('data:\n'), isEmpty);
+      }
+
+      // Blank line emits the 4 empty lines and resets the retained budget.
+      expect(parser.addChunk('\n'), <SseFrame>[const SseFrame(data: '\n\n\n')]);
+
+      // After reset, the same budget allows 4 empty data lines again.
+      for (int i = 0; i < 4; i += 1) {
+        expect(parser.addChunk('data:\n'), isEmpty);
+      }
+      // The 5th empty line exceeds the budget (4 retained + 4-char "data" prefix).
+      expect(() => parser.addChunk('data:\n'), throwsFormatException);
+      // Repeated attempts remain rejected without growing past the bound.
+      expect(() => parser.addChunk('data:\n'), throwsFormatException);
+      // Incomplete "data" prefix is flushed as the 5th empty line (5 <= 8),
+      // resetting the parser so a subsequent bounded frame succeeds.
+      final List<SseFrame> flushed = parser.close();
+      expect(flushed, <SseFrame>[const SseFrame(data: '\n\n\n\n')]);
+      expect(parser.addChunk('data: a\n\n'), <SseFrame>[
+        const SseFrame(data: 'a'),
+      ]);
+    });
+
+    test('enforces per-line overhead on multiline data at boundary', () {
+      final SseParser atBoundary = SseParser(maxBufferBytes: 11);
+      expect(atBoundary.addChunk('data: ab\ndata: cd\n\n'), <SseFrame>[
+        const SseFrame(data: 'ab\ncd'),
+      ]);
+      expect(atBoundary.addChunk('data: ef\ndata: gh\n\n'), <SseFrame>[
+        const SseFrame(data: 'ef\ngh'),
+      ]);
+
+      final SseParser underBoundary = SseParser(maxBufferBytes: 10);
+      expect(
+        () => underBoundary.addChunk('data: ab\ndata: cd\n\n'),
+        throwsFormatException,
+      );
+    });
   });
 }
