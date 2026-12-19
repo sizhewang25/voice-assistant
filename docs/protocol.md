@@ -1,7 +1,7 @@
 # Planned Brain Server Protocol
 
 > **Status: Design contract only — not yet implemented.**
-> There is no brain server, no mobile client, and no authorized model provider yet. This document defines the planned minimal contract for the text-first Pixel client milestone. Voice streaming will be specified in a later revision.
+> There is no brain server and no authorized model provider yet. The `mobile/` Flutter client currently implements only an offline local chat UI slice that fails honestly with `auth_not_configured` (`Model provider not configured`). This document defines the planned minimal contract for the future text-first Pixel client milestone. Voice streaming will be specified in a later revision.
 
 ## Core Principles
 

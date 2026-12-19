@@ -15,7 +15,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Verify required baseline files
+      - name: Verify required baseline and mobile scaffold files
         shell: bash
         run: |
           set -euo pipefail
@@ -27,11 +27,16 @@ jobs:
             "docs/development.md"
             "docs/protocol.md"
             ".github/workflows/baseline.yml"
+            ".github/workflows/flutter.yml"
+            "mobile/pubspec.yaml"
+            "mobile/analysis_options.yaml"
+            "mobile/lib/main.dart"
+            "mobile/test/widget_test.dart"
           )
           failed=0
           for file in "${required[@]}"; do
             if [ ! -s "$file" ]; then
-              echo "Missing or empty required baseline file: $file"
+              echo "Missing or empty required file: $file"
               failed=1
             fi
           done
@@ -46,6 +51,22 @@ jobs:
           failed=0
           while IFS= read -r -d '' file; do
             if [ ! -f "$file" ]; then
+              continue
+            fi
+            # Skip binary generated assets and tool-managed native project files
+            # where tabs or CRLF are standard upstream format.
+            case "$file" in
+              *.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.jar|*.ttf|*.otf|*.pdf|*.car|*.icns|*.zip|*.gz)
+                continue
+                ;;
+              mobile/android/gradlew|mobile/android/gradlew.bat|mobile/android/gradle/wrapper/*)
+                continue
+                ;;
+              mobile/ios/Runner.xcodeproj/*|mobile/ios/Runner.xcworkspace/*|mobile/ios/Runner/Base.lproj/*|mobile/ios/Runner/Assets.xcassets/*|mobile/ios/Runner/Info.plist|mobile/ios/Flutter/*)
+                continue
+                ;;
+            esac
+            if [ -s "$file" ] && ! LC_ALL=C grep -Iq . "$file"; then
               continue
             fi
             if grep -n '[[:blank:]]$' "$file"; then
@@ -91,8 +112,18 @@ jobs:
                 echo "Forbidden secret or build file tracked: $file"
                 failed=1
                 ;;
-              pubspec.yaml|pubspec.lock|package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
-                echo "Unexpected dependency or lockfile in baseline: $file"
+              pubspec.yaml|pubspec.lock)
+                case "$file" in
+                  mobile/pubspec.yaml|mobile/pubspec.lock)
+                    ;;
+                  *)
+                    echo "Unexpected Flutter manifest or lockfile outside mobile/: $file"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              package.json|package-lock.json|yarn.lock|pnpm-lock.yaml|Pipfile.lock|poetry.lock|uv.lock|Cargo.lock|Podfile.lock|Gemfile.lock)
+                echo "Unexpected dependency or lockfile: $file"
                 failed=1
                 ;;
             esac
