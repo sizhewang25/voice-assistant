@@ -5,6 +5,10 @@ import {
   createOllamaProvider,
   createUnconfiguredProvider,
 } from './ollama_provider.mjs';
+import {
+  createOpenAiSttProvider,
+  createUnconfiguredSttProvider,
+} from './stt_provider.mjs';
 
 function main() {
   let config;
@@ -55,8 +59,19 @@ function main() {
     provider = createUnconfiguredProvider();
   }
 
+  const sttProvider = config.sttConfigured
+    ? createOpenAiSttProvider({
+        baseUrl: config.sttBaseUrl,
+        apiKey: config.sttApiKey,
+        defaultLanguage: config.sttLanguage,
+        timeoutMs: config.limits.sttTimeoutMs,
+        maxAudioBytes: config.limits.maxAudioBytes,
+      })
+    : createUnconfiguredSttProvider();
+
   const brain = createBrainServer({
     provider,
+    sttProvider,
     limits: config.limits,
     onLog: writeLog,
   });

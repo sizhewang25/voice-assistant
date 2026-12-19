@@ -34,9 +34,11 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxReplayEventsPerTurn: 200,
   maxListenersPerTurn: 4,
   upstreamTimeoutMs: 60 * 1000,
-  upstreamHeaderTimeoutMs: 10 * 1000,
+  upstreamHeaderTimeoutMs: 25 * 1000,
   upstreamFirstContentTimeoutMs: 30 * 1000,
   upstreamIdleTimeoutMs: 15 * 1000,
+  sttTimeoutMs: 20 * 1000,
+  maxAudioBytes: 5 * 1024 * 1024,
   maxUpstreamLineBytes: 64 * 1024,
   serverHeadersTimeoutMs: 15 * 1000,
   serverRequestTimeoutMs: 30 * 1000,
@@ -279,6 +281,18 @@ export function loadConfig(env = process.env) {
     'OLLAMA_NUM_CTX',
   );
 
+  const rawSttBaseUrl = typeof env.STT_BASE_URL === 'string'
+    ? env.STT_BASE_URL.trim()
+    : '';
+  const sttBaseUrl = rawSttBaseUrl ? parseProviderBaseUrl(rawSttBaseUrl) : null;
+  const sttApiKey = typeof env.STT_API_KEY === 'string'
+    ? env.STT_API_KEY.trim()
+    : '';
+  const sttLanguage = typeof env.STT_LANGUAGE === 'string' && env.STT_LANGUAGE.trim()
+    ? env.STT_LANGUAGE.trim()
+    : 'zh,en';
+  const sttConfigured = Boolean(sttBaseUrl);
+
   if (rawProvider === 'codex-ssh') {
     const rawSshTarget = typeof env.CODEX_SSH_TARGET === 'string'
       ? env.CODEX_SSH_TARGET
@@ -308,6 +322,10 @@ export function loadConfig(env = process.env) {
       ollamaNumCtx,
       codexSshTarget,
       codexRemoteCwd,
+      sttBaseUrl,
+      sttApiKey,
+      sttLanguage,
+      sttConfigured,
       providerConfigured: true,
       limits: Object.freeze({
         ...DEFAULT_LIMITS,
@@ -332,6 +350,10 @@ export function loadConfig(env = process.env) {
     ollamaNumCtx,
     codexSshTarget: null,
     codexRemoteCwd: null,
+    sttBaseUrl,
+    sttApiKey,
+    sttLanguage,
+    sttConfigured,
     providerConfigured,
     limits: Object.freeze({
       ...DEFAULT_LIMITS,
