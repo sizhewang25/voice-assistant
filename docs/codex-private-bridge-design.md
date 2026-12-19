@@ -39,7 +39,7 @@ The current stateless `streamChat(messages)` abstraction must be extended for fu
 | --- | --- | --- |
 | `session_id` | Opaque native `threadId` | Bind 1:1 server-side; never expose raw JSON-RPC state. Send **only the new user input** on subsequent `turn/start` calls; never reappend full stored history. |
 | `turn_id` | Native `turn.id` (from `turn/start` / notifications) | Deduplicate retried `(session_id, turn_id)` submissions in the brain so duplicate turns are never launched. |
-| `event_id` | Brain-assigned monotonic sequence | Brain owns delivery, replay buffer, ordering, and idempotency; duplicate upstream notifications are suppressed. |
+| `event_id` | Brain-assigned monotonic sequence | Brain owns delivery, replay buffer, ordering, and idempotency; suppress duplicate upstream notifications only where native identity or terminal evidence supports it (`item/agentMessage/delta` lacks sequence IDs, so arbitrary deduplication is not guaranteed and equal-text deltas must be preserved). |
 | Streaming text | `item/agentMessage/delta` | Map delta text into `message.delta`. Ignore non-text tool/reasoning deltas in chat output. |
 | Turn end | `turn/completed` (`turn.status`) | `completed` -> `turn.completed`, `interrupted` -> `turn.cancelled`, `failed` -> `turn.error`. |
 | Upstream errors | `error` notification (`willRetry`) | Treat `willRetry: true` as non-terminal (optionally emit `heartbeat`); finalize as `turn.error` only on terminal failure. |
