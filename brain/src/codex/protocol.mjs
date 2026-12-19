@@ -241,10 +241,7 @@ const CLIENT_INFO_KEYS = new Set(['name', 'version', 'title']);
  * Never spreads caller config/capabilities.
  */
 export function buildInitializeParams(clientInfo) {
-  assertOnlyAllowedKeys(clientInfo, CLIENT_INFO_KEYS, 'clientInfo', {
-    errorCode: 'invalid_config',
-    statusCode: 500,
-  });
+  assertOnlyAllowedKeys(clientInfo, CLIENT_INFO_KEYS, 'clientInfo');
   const out = {
     name: validateClientMetaString(clientInfo.name, 'clientInfo.name'),
     version: validateClientMetaString(clientInfo.version, 'clientInfo.version'),
