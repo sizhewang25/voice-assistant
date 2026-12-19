@@ -1,0 +1,854 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import test from 'node:test';
+
+import { createCodexStdioBridge } from '../src/codex/bridge.mjs';
+
+function createMockTransport({ onWrite = () => {} } = {}) {
+  const transport = new EventEmitter();
+  const stdout = new EventEmitter();
+  const written = [];
+  const stdin = {
+    destroyed: false,
+    writableEnded: false,
+    write(chunk) {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const parsed = JSON.parse(text.trim());
+      written.push(parsed);
+      onWrite(parsed, { transport, stdout, send, sendRaw, written });
+    },
+  };
+  transport.stdin = stdin;
+  transport.stdout = stdout;
+
+  function send(frame) {
+    stdout.emit('data', Buffer.from(`${JSON.stringify(frame)}\n`, 'utf8'));
+  }
+
+  function sendRaw(buf) {
+    stdout.emit('data', buf);
+  }
+
+  return { transport, stdout, stdin, written, send, sendRaw };
+}
+
+function makeThreadResponse(threadId) {
+  return {
+    approvalPolicy: 'on-request',
+    approvalsReviewer: 'user',
+    cwd: '/tmp/isolated',
+    model: 'gpt-5-codex',
+    modelProvider: 'openai',
+    sandbox: { type: 'readOnly', networkAccess: false },
+    thread: {
+      id: threadId,
+      cliVersion: '0.178.0-alpha.5',
+      createdAt: 1734600000,
+      cwd: '/tmp/isolated',
+      ephemeral: true,
+      modelProvider: 'openai',
+      preview: '',
+      projectId: null,
+      sessionId: 'native_sess_1',
+      source: 'appServer',
+      status: { type: 'idle' },
+      turns: [],
+      updatedAt: 1734600000,
+    },
+  };
+}
+
+function makeTurn(id, status = 'inProgress', error = null) {
+  return {
+    id,
+    items: [],
+    status,
+    error,
+  };
+}
+
+async function setupReadyBridge(opts = {}) {
+  const events = [];
+  const mock = createMockTransport({
+    onWrite(frame, ctx) {
+      if (frame.method === 'initialize') {
+        ctx.send({
+          id: frame.id,
+          result: {
+            codexHome: '/Users/secret/.codex',
+            platformFamily: 'unix',
+            platformOs: 'macos',
+            userAgent: 'codex-test/0.178.0-alpha.5',
+          },
+        });
+        return;
+      }
+      if (opts.onWrite) {
+        opts.onWrite(frame, ctx);
+      }
+    },
+  });
+
+  const bridge = createCodexStdioBridge({
+    transport: mock.transport,
+    limits: opts.limits,
+    onEvent: (ev) => events.push(ev),
+  });
+
+  await bridge.initialize();
+  return { bridge, mock, events };
+}
+
+async function withDeadlineWait(promise, timeoutMs = 1000) {
+  let timer = null;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for deadline test after ${timeoutMs}ms.`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, guard]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+test('bridge requires injected process-like transport and exposes no arbitrary RPC method', () => {
+  assert.throws(() => createCodexStdioBridge(), TypeError);
+  assert.throws(() => createCodexStdioBridge({ transport: {} }), TypeError);
+
+  const mock = createMockTransport();
+  const bridge = createCodexStdioBridge({ transport: mock.transport });
+  assert.equal('request' in bridge, false);
+  assert.equal('send' in bridge, false);
+  assert.equal('sendRaw' in bridge, false);
+  assert.equal('spawn' in bridge, false);
+  bridge.dispose();
+});
+
+test('full handshake, single-new-text multi-turn lifecycle, equal repeated deltas, and fragmented UTF-8', async () => {
+  let threadCount = 0;
+  let turnCount = 0;
+  const { bridge, mock, events } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        threadCount += 1;
+        ctx.send({ id: frame.id, result: makeThreadResponse(`thr_${threadCount}`) });
+        return;
+      }
+      if (frame.method === 'turn/start') {
+        turnCount += 1;
+        const turnId = `trn_${turnCount}`;
+        ctx.send({ id: frame.id, result: { turn: makeTurn(turnId, 'inProgress') } });
+        ctx.send({
+          method: 'turn/started',
+          params: { threadId: frame.params.threadId, turn: makeTurn(turnId, 'inProgress') },
+        });
+        if (turnCount === 1) {
+          // Repeated equal-text deltas MUST NOT be deduplicated (no sequence ID upstream).
+          const d1 = JSON.stringify({
+            method: 'item/agentMessage/delta',
+            params: { threadId: frame.params.threadId, turnId, itemId: 'msg_1', delta: 'ha ' },
+          });
+          const d2 = JSON.stringify({
+            method: 'item/agentMessage/delta',
+            params: { threadId: frame.params.threadId, turnId, itemId: 'msg_1', delta: 'ha ' },
+          });
+          const d3 = JSON.stringify({
+            method: 'item/agentMessage/delta',
+            params: { threadId: frame.params.threadId, turnId, itemId: 'msg_1', delta: '👋' },
+          });
+          const chunk = Buffer.from(`${d1}\r\n${d2}\n${d3}\n`, 'utf8');
+          for (let i = 0; i < chunk.byteLength; i += 3) {
+            ctx.sendRaw(chunk.subarray(i, Math.min(i + 3, chunk.byteLength)));
+          }
+          ctx.send({
+            method: 'turn/completed',
+            params: { threadId: frame.params.threadId, turn: makeTurn(turnId, 'completed') },
+          });
+          // Duplicate terminal notification must be suppressed.
+          ctx.send({
+            method: 'turn/completed',
+            params: { threadId: frame.params.threadId, turn: makeTurn(turnId, 'completed') },
+          });
+        } else {
+          ctx.send({
+            method: 'item/agentMessage/delta',
+            params: { threadId: frame.params.threadId, turnId, itemId: 'msg_2', delta: 'second reply' },
+          });
+          ctx.send({
+            method: 'turn/completed',
+            params: { threadId: frame.params.threadId, turn: makeTurn(turnId, 'completed') },
+          });
+        }
+      }
+    },
+  });
+
+  // Handshake order: initialize request then initialized notification.
+  assert.equal(mock.written[0].method, 'initialize');
+  assert.equal(mock.written[1].method, 'initialized');
+  assert.equal('id' in mock.written[1], false);
+  // codexHome must not be leaked in serverInfo.
+  assert.equal('codexHome' in bridge.serverInfo, false);
+
+  const s = await bridge.startSession({ sessionId: 'sess_1' });
+  assert.equal(s.thread_id, 'thr_1');
+  assert.equal(s.duplicate, false);
+
+  const t1 = await bridge.submitTurn({ sessionId: 'sess_1', turnId: 'turn_1', text: 'First question' });
+  const r1 = await t1.completion;
+  assert.equal(r1.status, 'completed');
+  assert.equal(r1.outcome, 'completed');
+  assert.equal(r1.assistant_text, 'ha ha 👋');
+
+  const t2 = await bridge.submitTurn({ sessionId: 'sess_1', turnId: 'turn_2', text: 'Follow up' });
+  const r2 = await t2.completion;
+  assert.equal(r2.status, 'completed');
+  assert.equal(r2.assistant_text, 'second reply');
+
+  // Second turn/start sends ONLY the new text (not full history).
+  const turnStarts = mock.written.filter((f) => f.method === 'turn/start');
+  assert.equal(turnStarts.length, 2);
+  assert.deepEqual(turnStarts[0].params, {
+    threadId: 'thr_1',
+    input: [{ type: 'text', text: 'First question' }],
+  });
+  assert.deepEqual(turnStarts[1].params, {
+    threadId: 'thr_1',
+    input: [{ type: 'text', text: 'Follow up' }],
+  });
+
+  // Local event IDs strictly monotonic and duplicate turn/completed suppressed.
+  assert.deepEqual(
+    events.map((e) => e.event_id),
+    events.map((_, i) => i + 1),
+  );
+  const completedEvents = events.filter((e) => e.type === 'turn.completed');
+  assert.equal(completedEvents.length, 2);
+  const deltaTexts = events.filter((e) => e.type === 'message.delta').map((e) => e.data.text);
+  assert.deepEqual(deltaTexts, ['ha ', 'ha ', '👋', 'second reply']);
+
+  bridge.dispose();
+});
+
+test('early notifications before turn/start response are buffered and drained in order', async () => {
+  const { bridge, events } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_early') });
+        return;
+      }
+      if (frame.method === 'turn/start') {
+        // Emit turn/started, initial deltas, duplicate turn/started BEFORE responding to turn/start!
+        ctx.send({
+          method: 'turn/started',
+          params: { threadId: 'thr_early', turn: makeTurn('trn_early', 'inProgress') },
+        });
+        ctx.send({
+          method: 'turn/started',
+          params: { threadId: 'thr_early', turn: makeTurn('trn_early', 'inProgress') },
+        });
+        ctx.send({
+          method: 'item/agentMessage/delta',
+          params: { threadId: 'thr_early', turnId: 'trn_early', itemId: 'i1', delta: 'first-' },
+        });
+        ctx.send({
+          method: 'item/agentMessage/delta',
+          params: { threadId: 'thr_early', turnId: 'trn_early', itemId: 'i1', delta: 'second' },
+        });
+        ctx.send({
+          method: 'turn/completed',
+          params: { threadId: 'thr_early', turn: makeTurn('trn_early', 'completed') },
+        });
+        // Now send the RPC response.
+        ctx.send({ id: frame.id, result: { turn: makeTurn('trn_early', 'inProgress') } });
+      }
+    },
+  });
+
+  await bridge.startSession({ sessionId: 'sess_e' });
+  const submitted = await bridge.submitTurn({ sessionId: 'sess_e', turnId: 't_e', text: 'hi' });
+  const finalRes = await submitted.completion;
+
+  assert.equal(finalRes.status, 'completed');
+  assert.equal(finalRes.assistant_text, 'first-second');
+  assert.equal(events.filter((e) => e.type === 'turn.started').length, 1);
+  assert.equal(events.filter((e) => e.type === 'turn.completed').length, 1);
+
+  bridge.dispose();
+});
+
+test('dedup same client turnId/same text, conflict on different body, and no blind replay on uncertain turn', async () => {
+  let turnStartCount = 0;
+  const { bridge } = await setupReadyBridge({
+    limits: { requestTimeoutMs: 40, turnTimeoutMs: 500, turnIdleTimeoutMs: 500 },
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_dup') });
+        return;
+      }
+      if (frame.method === 'turn/start') {
+        turnStartCount += 1;
+        // Intentionally drop ack so turn becomes uncertain on request timeout.
+      }
+    },
+  });
+
+  await bridge.startSession({ sessionId: 'sess_d' });
+  const first = await withDeadlineWait(
+    bridge.submitTurn({ sessionId: 'sess_d', turnId: 'turn_x', text: 'hello' }),
+    1000,
+  );
+  assert.equal(first.duplicate, false);
+  assert.equal(first.turn.status, 'uncertain');
+  assert.equal(first.turn.uncertain, true);
+  assert.equal(turnStartCount, 1);
+
+  // Same turnId + same text -> dedup without re-sending turn/start.
+  const retry = await bridge.submitTurn({ sessionId: 'sess_d', turnId: 'turn_x', text: '  hello  ' });
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.turn.uncertain, true);
+  assert.equal(turnStartCount, 1);
+
+  // Same turnId + different text -> 409 conflict.
+  await assert.rejects(
+    () => bridge.submitTurn({ sessionId: 'sess_d', turnId: 'turn_x', text: 'different body' }),
+    (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+  );
+
+  // New turn on uncertain thread must NOT replay blindly.
+  await assert.rejects(
+    () => bridge.submitTurn({ sessionId: 'sess_d', turnId: 'turn_y', text: 'new text' }),
+    (err) => err.code === 'turn_conflict',
+  );
+  assert.equal(turnStartCount, 1);
+
+  bridge.dispose();
+});
+
+test('narrow params deny caller config/cwd/policy fields and session-thread isolation holds', async () => {
+  const { bridge } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_iso') });
+        return;
+      }
+      if (frame.method === 'thread/resume') {
+        ctx.send({ id: frame.id, result: makeThreadResponse(frame.params.threadId) });
+      }
+    },
+  });
+
+  await assert.rejects(
+    () => bridge.startSession({ sessionId: 's1', cwd: '/etc', config: { sandbox: 'danger-full-access' } }),
+    (err) => err.code === 'invalid_request',
+  );
+  await bridge.startSession({ sessionId: 's1' });
+  await assert.rejects(
+    () => bridge.resumeSession({ sessionId: 's2', threadId: 'thr_iso' }),
+    (err) => err.code === 'turn_conflict',
+  );
+  await assert.rejects(
+    () => bridge.submitTurn({ sessionId: 's1', turnId: 't1', text: 'hi', approvalPolicy: 'never' }),
+    (err) => err.code === 'invalid_request',
+  );
+  await assert.rejects(
+    () => bridge.submitTurn({ sessionId: 's1', turnId: 't1', text: 'hi', messages: [{ role: 'user', content: 'old' }] }),
+    (err) => err.code === 'invalid_request',
+  );
+
+  bridge.dispose();
+});
+
+test('server-initiated requests are denied with bounded JSON-RPC error and tool events are flagged honestly', async () => {
+  const { bridge, mock, events } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_tool') });
+        return;
+      }
+      if (frame.method === 'turn/start') {
+        ctx.send({ id: frame.id, result: { turn: makeTurn('trn_tool', 'inProgress') } });
+      }
+    },
+  });
+
+  await bridge.startSession({ sessionId: 's_tool' });
+  const sub = await bridge.submitTurn({ sessionId: 's_tool', turnId: 't_tool', text: 'hi' });
+
+  // Server sends approval, dynamic tool call, and auth refresh requests.
+  for (const [id, method] of [
+    ['req_1', 'item/commandExecution/requestApproval'],
+    ['req_2', 'item/tool/call'],
+    ['req_3', 'account/chatgptAuthTokens/refresh'],
+  ]) {
+    mock.send({ id, method, params: { secret: 'do-not-leak' } });
+  }
+
+  // Server emits unsupported tool item twice with same id (dedup by item_id).
+  const toolItem = {
+    method: 'item/started',
+    params: {
+      threadId: 'thr_tool',
+      turnId: 'trn_tool',
+      item: {
+        id: 'tool_99',
+        type: 'mcpToolCall',
+        server: 'fs',
+        tool: 'readFile',
+        arguments: { path: '/secret' },
+        status: 'inProgress',
+      },
+    },
+  };
+  mock.send(toolItem);
+  mock.send(toolItem);
+
+  mock.send({
+    method: 'item/agentMessage/delta',
+    params: { threadId: 'thr_tool', turnId: 'trn_tool', itemId: 'm1', delta: 'ok' },
+  });
+  mock.send({
+    method: 'turn/completed',
+    params: { threadId: 'thr_tool', turn: makeTurn('trn_tool', 'completed') },
+  });
+  await sub.completion;
+
+  const errorReplies = mock.written.filter((f) => 'error' in f && !('method' in f));
+  assert.equal(errorReplies.length, 3);
+  assert.deepEqual(errorReplies.map((r) => r.id), ['req_1', 'req_2', 'req_3']);
+  for (const r of errorReplies) {
+    assert.equal(r.error.code, -32001);
+  }
+
+  const toolEvents = events.filter((e) => e.type === 'codex.unsupported_tool_event');
+  assert.equal(toolEvents.length, 1);
+  assert.equal(toolEvents[0].data.item_type, 'mcpToolCall');
+  assert.equal(toolEvents[0].data.upstream_prevention_proven, false);
+  assert.equal(JSON.stringify(toolEvents[0]).includes('/secret'), false);
+
+  bridge.dispose();
+});
+
+test('interrupt ack alone does not confirm cancel; waits for turn/completed interrupted or honest completed race', async () => {
+  // Case 1: Ack arrives, then turn/completed interrupted arrives.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_i1') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_i1', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          // Send ACK immediately, delay terminal notification.
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_i1' });
+    await bridge.submitTurn({ sessionId: 's_i1', turnId: 't_i1', text: 'long' });
+
+    let resolved = false;
+    const cancelPromise = bridge.interruptTurn({ sessionId: 's_i1', turnId: 't_i1' }).then((r) => {
+      resolved = true;
+      return r;
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(resolved, false); // Ack alone must NOT resolve cancel!
+
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_i1', turn: makeTurn('trn_i1', 'interrupted') },
+    });
+    const res = await cancelPromise;
+    assert.equal(res.status, 'cancelled');
+    assert.equal(res.cancelled, true);
+    assert.equal(res.outcome, 'cancelled');
+    assert.equal(res.acked, true);
+    bridge.dispose();
+  }
+
+  // Case 2: Completed race returns honest completed.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_i2') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_i2', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+          ctx.send({
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thr_i2', turnId: 'trn_i2', itemId: 'm2', delta: 'done' },
+          });
+          ctx.send({
+            method: 'turn/completed',
+            params: { threadId: 'thr_i2', turn: makeTurn('trn_i2', 'completed') },
+          });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_i2' });
+    await bridge.submitTurn({ sessionId: 's_i2', turnId: 't_i2', text: 'race' });
+    const res = await bridge.interruptTurn({ sessionId: 's_i2', turnId: 't_i2' });
+    assert.equal(res.status, 'completed');
+    assert.equal(res.cancelled, false);
+    assert.equal(res.outcome, 'completed');
+    assert.equal(mock.written.some((f) => f.method === 'turn/interrupt'), true);
+    bridge.dispose();
+  }
+
+  // Case 3: Interrupt ACK succeeds but turn/completed never arrives -> unknown.
+  {
+    const { bridge } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 40 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_i3') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_i3', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_i3' });
+    await bridge.submitTurn({ sessionId: 's_i3', turnId: 't_i3', text: 'stuck' });
+    const res = await withDeadlineWait(
+      bridge.interruptTurn({ sessionId: 's_i3', turnId: 't_i3' }),
+      1000,
+    );
+    assert.equal(res.status, 'unknown');
+    assert.equal(res.cancelled, false);
+    assert.equal(res.acked, true);
+    assert.equal(res.cancellation_unknown, true);
+    bridge.dispose();
+  }
+
+  // Case 4: Failed cancel RPC -> unknown, not cancelled.
+  {
+    const { bridge } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_i4') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_i4', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'internal failure' } });
+        }
+      },
+    });
+
+    await bridge.startSession({ sessionId: 's_i4' });
+    await bridge.submitTurn({ sessionId: 's_i4', turnId: 't_i4', text: 'fail cancel' });
+    const res = await bridge.interruptTurn({ sessionId: 's_i4', turnId: 't_i4' });
+    assert.equal(res.status, 'unknown');
+    assert.equal(res.cancelled, false);
+    assert.equal(res.acked, false);
+    assert.equal(res.cancellation_unknown, true);
+    bridge.dispose();
+  }
+});
+
+test('error willRetry is nonterminal while willRetry false and rate limit errors terminate cleanly', async () => {
+  const { bridge, mock, events } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_r') });
+      } else if (frame.method === 'turn/start') {
+        const id = frame.params.input[0].text === 'retry-ok' ? 'trn_r1' : 'trn_r2';
+        ctx.send({ id: frame.id, result: { turn: makeTurn(id, 'inProgress') } });
+      }
+    },
+  });
+
+  await bridge.startSession({ sessionId: 's_r' });
+
+  const s1 = await bridge.submitTurn({ sessionId: 's_r', turnId: 't_r1', text: 'retry-ok' });
+  mock.send({
+    method: 'error',
+    params: {
+      threadId: 'thr_r',
+      turnId: 'trn_r1',
+      willRetry: true,
+      error: { codexErrorInfo: 'rateLimitExceeded', message: 'secret retry msg' },
+    },
+  });
+  mock.send({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        planType: 'private_plan',
+        rateLimitReachedType: 'rate_limit_reached',
+        primary: { usedPercent: 95, windowDurationMins: 300, resetsAt: 1734600000 },
+      },
+    },
+  });
+  mock.send({
+    method: 'item/agentMessage/delta',
+    params: { threadId: 'thr_r', turnId: 'trn_r1', itemId: 'm1', delta: 'recovered' },
+  });
+  mock.send({
+    method: 'turn/completed',
+    params: { threadId: 'thr_r', turn: makeTurn('trn_r1', 'completed') },
+  });
+  const r1 = await s1.completion;
+  assert.equal(r1.status, 'completed');
+  assert.equal(r1.assistant_text, 'recovered');
+  assert.equal(events.filter((e) => e.type === 'codex.turn_retry').length, 1);
+  assert.equal(events.filter((e) => e.type === 'codex.rate_limits').length, 1);
+  assert.equal(JSON.stringify(events).includes('secret retry msg'), false);
+  assert.equal(JSON.stringify(events).includes('private_plan'), false);
+
+  const s2 = await bridge.submitTurn({ sessionId: 's_r', turnId: 't_r2', text: 'retry-fail' });
+  mock.send({
+    method: 'error',
+    params: {
+      threadId: 'thr_r',
+      turnId: 'trn_r2',
+      willRetry: false,
+      error: { codexErrorInfo: 'usageLimitExceeded', message: 'private billing msg' },
+    },
+  });
+  const r2 = await s2.completion;
+  assert.equal(r2.status, 'error');
+  assert.equal(r2.error.code, 'rate_limited');
+  assert.equal(r2.error.retryable, false);
+  assert.equal(JSON.stringify(r2).includes('private billing msg'), false);
+
+  bridge.dispose();
+});
+
+test('process exit fails pending work, detaches listeners, marks cancel unknown, and does not auto-restart', async () => {
+  const { bridge, mock } = await setupReadyBridge({
+    onWrite(frame, ctx) {
+      if (frame.method === 'thread/start') {
+        ctx.send({ id: frame.id, result: makeThreadResponse('thr_exit') });
+      } else if (frame.method === 'turn/start') {
+        ctx.send({ id: frame.id, result: { turn: makeTurn('trn_exit', 'inProgress') } });
+      }
+    },
+  });
+
+  await bridge.startSession({ sessionId: 's_exit' });
+  const sub = await bridge.submitTurn({ sessionId: 's_exit', turnId: 't_exit', text: 'hello' });
+  const cancelPromise = bridge.interruptTurn({ sessionId: 's_exit', turnId: 't_exit' });
+
+  assert.ok(mock.transport.listenerCount('exit') > 0);
+  assert.ok(mock.stdout.listenerCount('data') > 0);
+
+  mock.transport.emit('exit', 1, null);
+
+  const [turnRes, cancelRes] = await Promise.all([sub.completion, cancelPromise]);
+  assert.equal(turnRes.status, 'uncertain');
+  assert.equal(turnRes.cancellation_unknown, true);
+  assert.equal(cancelRes.status, 'unknown');
+  assert.equal(cancelRes.cancelled, false);
+  assert.equal(cancelRes.cancellation_unknown, true);
+
+  assert.equal(bridge.closed, true);
+  assert.equal(mock.transport.listenerCount('exit'), 0);
+  assert.equal(mock.stdout.listenerCount('data'), 0);
+
+  // No auto-restart.
+  await assert.rejects(
+    () => bridge.initialize(),
+    (err) => err.code === 'provider_unavailable',
+  );
+  await assert.rejects(
+    () => bridge.startSession({ sessionId: 's_after' }),
+    (err) => err.code === 'provider_unavailable',
+  );
+});
+
+test('bounds enforce maxAssistantChars, maxSessions, and maxEarlyNotificationsPerThread', async () => {
+  // Output limit exceeded.
+  {
+    const { bridge, mock, events } = await setupReadyBridge({
+      limits: { maxAssistantChars: 5, interruptTimeoutMs: 50 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_cap') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_cap', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, result: {} });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_cap' });
+    const sub = await bridge.submitTurn({ sessionId: 's_cap', turnId: 't_cap', text: 'hi' });
+    mock.send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thr_cap', turnId: 'trn_cap', itemId: 'm1', delta: '123456789' },
+    });
+    const res = await sub.completion;
+    assert.equal(res.status, 'error');
+    assert.equal(res.outcome, 'output_limit_exceeded');
+    assert.equal(res.assistant_text, '12345');
+    assert.equal(events.find((e) => e.type === 'turn.error').data.partial_length, 5);
+    bridge.dispose();
+  }
+
+  // Max sessions evicts oldest idle session cleanly.
+  {
+    let n = 0;
+    const { bridge } = await setupReadyBridge({
+      limits: { maxSessions: 1 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          n += 1;
+          ctx.send({ id: frame.id, result: makeThreadResponse(`thr_ms_${n}`) });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_old' });
+    await bridge.startSession({ sessionId: 's_new' });
+    assert.throws(
+      () => bridge.getSession('s_old'),
+      (err) => err.code === 'session_not_found',
+    );
+    assert.equal(bridge.getSession('s_new').thread_id, 'thr_ms_2');
+    bridge.dispose();
+  }
+
+  // Max early notifications overflow fails turn uncertain instead of unbounded buffering.
+  {
+    const { bridge } = await setupReadyBridge({
+      limits: { maxEarlyNotificationsPerThread: 2, requestTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_buf') });
+        } else if (frame.method === 'turn/start') {
+          for (let i = 0; i < 4; i += 1) {
+            ctx.send({
+              method: 'item/agentMessage/delta',
+              params: { threadId: 'thr_buf', turnId: 'trn_buf', itemId: 'm1', delta: 'a' },
+            });
+          }
+          ctx.send({ id: frame.id, result: { turn: makeTurn('trn_buf', 'inProgress') } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_buf' });
+    const sub = await bridge.submitTurn({ sessionId: 's_buf', turnId: 't_buf', text: 'hi' });
+    const res = await sub.completion;
+    assert.equal(res.status, 'uncertain');
+    assert.equal(res.error.code, 'provider_unavailable');
+    bridge.dispose();
+  }
+});
+
+test('duplicate RPC responses do not launch or complete twice while repeated equal text is preserved', async () => {
+  let threadStartCount = 0;
+  let turnStartCount = 0;
+  const events = [];
+  const mock = createMockTransport({
+    onWrite(frame, ctx) {
+      if (frame.method === 'initialize') {
+        const initResult = {
+          id: frame.id,
+          result: {
+            platformFamily: 'unix',
+            platformOs: 'macos',
+            userAgent: 'codex-test/0.178.0-alpha.5',
+          },
+        };
+        ctx.send(initResult);
+        // Duplicate initialize response must be ignored as unknown_response_id.
+        ctx.send(initResult);
+        return;
+      }
+      if (frame.method === 'thread/start') {
+        threadStartCount += 1;
+        const threadRes = { id: frame.id, result: makeThreadResponse('thr_dup_rpc') };
+        ctx.send(threadRes);
+        ctx.send(threadRes);
+        return;
+      }
+      if (frame.method === 'turn/start') {
+        turnStartCount += 1;
+        ctx.send({ id: frame.id, result: { turn: makeTurn('trn_dup_rpc', 'inProgress') } });
+        // Duplicate turn/start response (even with a different turn id / completed status)
+        // must NOT re-launch, bind a second turn, or complete twice.
+        ctx.send({ id: frame.id, result: { turn: makeTurn('trn_dup_rpc_second', 'completed') } });
+        for (let i = 0; i < 3; i += 1) {
+          ctx.send({
+            method: 'item/agentMessage/delta',
+            params: {
+              threadId: 'thr_dup_rpc',
+              turnId: 'trn_dup_rpc',
+              itemId: 'msg_dup_1',
+              delta: 'echo ',
+            },
+          });
+        }
+        ctx.send({
+          method: 'turn/completed',
+          params: { threadId: 'thr_dup_rpc', turn: makeTurn('trn_dup_rpc', 'completed') },
+        });
+        ctx.send({
+          method: 'turn/completed',
+          params: { threadId: 'thr_dup_rpc', turn: makeTurn('trn_dup_rpc', 'completed') },
+        });
+      }
+    },
+  });
+
+  const bridge = createCodexStdioBridge({
+    transport: mock.transport,
+    onEvent: (ev) => events.push(ev),
+  });
+
+  await bridge.initialize();
+  assert.equal(mock.written.filter((f) => f.method === 'initialized').length, 1);
+
+  await bridge.startSession({ sessionId: 'sess_dup_rpc' });
+  assert.equal(threadStartCount, 1);
+
+  const submitted = await bridge.submitTurn({
+    sessionId: 'sess_dup_rpc',
+    turnId: 'turn_dup_rpc',
+    text: 'repeat please',
+  });
+  const result = await submitted.completion;
+
+  // Post-completion duplicate turn/start RPC response must also be ignored.
+  const turnStartId = mock.written.find((f) => f.method === 'turn/start').id;
+  mock.send({ id: turnStartId, result: { turn: makeTurn('trn_dup_rpc_late', 'completed') } });
+
+  assert.equal(turnStartCount, 1);
+  assert.equal(result.native_turn_id, 'trn_dup_rpc');
+  assert.equal(result.status, 'completed');
+  assert.equal(result.assistant_text, 'echo echo echo ');
+
+  const protocolErrors = events.filter(
+    (e) => e.type === 'codex.protocol_error' && e.data.code === 'unknown_response_id',
+  );
+  assert.equal(protocolErrors.length, 4);
+
+  const sessionEvents = events.filter((e) => e.session_id === 'sess_dup_rpc');
+  assert.deepEqual(
+    sessionEvents.map((e) => e.event_id),
+    sessionEvents.map((_, i) => i + 1),
+  );
+  assert.equal(sessionEvents.filter((e) => e.type === 'turn.started').length, 1);
+  assert.equal(sessionEvents.filter((e) => e.type === 'turn.completed').length, 1);
+  assert.deepEqual(
+    sessionEvents.filter((e) => e.type === 'message.delta').map((e) => e.data.text),
+    ['echo ', 'echo ', 'echo '],
+  );
+
+  bridge.dispose();
+});
