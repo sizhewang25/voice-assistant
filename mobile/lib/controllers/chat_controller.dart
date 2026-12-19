@@ -83,6 +83,12 @@ class ChatController extends ChangeNotifier {
 
   bool get hasTransport => _transport != null;
 
+  /// Optional STT upload transport when backed by [HttpChatTransport].
+  SttTransport? get sttTransport {
+    final ChatTransport? transport = _transport;
+    return transport is SttTransport ? transport as SttTransport : null;
+  }
+
   /// Validates and submits a user message.
   ///
   /// Returns `true` if the message was accepted into local state, or `false`
