@@ -209,10 +209,15 @@ export function createOpenAiSttProvider({
         model,
       });
 
+      if (signal?.aborted) {
+        throw new BrainError('turn_cancelled', 'STT request cancelled.', 499, false);
+      }
+
       const started = monotonicMs();
 
       return await new Promise((resolve, reject) => {
         let settled = false;
+        let timer = null;
         let req = null;
         let resRef = null;
 
@@ -221,7 +226,10 @@ export function createOpenAiSttProvider({
             return;
           }
           settled = true;
-          clearTimeout(timer);
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
           if (signal) {
             signal.removeEventListener('abort', onAbort);
           }
@@ -239,7 +247,10 @@ export function createOpenAiSttProvider({
             return;
           }
           settled = true;
-          clearTimeout(timer);
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
           if (signal) {
             signal.removeEventListener('abort', onAbort);
           }
@@ -250,15 +261,11 @@ export function createOpenAiSttProvider({
           finishError(new BrainError('turn_cancelled', 'STT request cancelled.', 499, false));
         };
 
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
         if (signal) {
           signal.addEventListener('abort', onAbort, { once: true });
         }
 
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           finishError(
             new BrainError(
               'stt_timeout',

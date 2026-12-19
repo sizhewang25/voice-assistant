@@ -173,3 +173,62 @@ test('STT proxy forwards multipart audio with Bearer auth, enforces bounds, and 
     await closeServer(mockStt);
   }
 });
+
+test('STT provider rejects pre-aborted signal with turn_cancelled (no ReferenceError)', async () => {
+  const provider = createOpenAiSttProvider({
+    baseUrl: 'http://127.0.0.1:9',
+    timeoutMs: 500,
+    maxAudioBytes: 64,
+  });
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    () => provider.transcribe({
+      audioBuffer: Buffer.from('RIFF'),
+      contentType: 'audio/wav',
+      signal: controller.signal,
+    }),
+    (err) => err.code === 'turn_cancelled' && err.statusCode === 499,
+  );
+});
+
+test('HTTP STT route cancels cleanly when client aborts before upload completes', async () => {
+  let providerCalls = 0;
+  const brain = createBrainServer({
+    provider: createUnconfiguredProvider(),
+    sttProvider: {
+      name: 'spy-stt',
+      configured: true,
+      async transcribe() {
+        providerCalls += 1;
+        return { text: 'should not run', language: 'en', duration_ms: 0 };
+      },
+    },
+  });
+  const baseUrl = await listen(brain.server);
+  try {
+    const parsed = new URL(baseUrl);
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: '/v1/stt/transcriptions',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'audio/wav',
+          'Content-Length': '100',
+        },
+      });
+      req.on('error', () => resolve());
+      req.write(Buffer.from('RIFF'));
+      setTimeout(() => {
+        req.destroy();
+        setTimeout(resolve, 40);
+      }, 20);
+    });
+    assert.equal(providerCalls, 0);
+  } finally {
+    await brain.close();
+  }
+});

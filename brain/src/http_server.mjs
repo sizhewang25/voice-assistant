@@ -353,7 +353,6 @@ export function createBrainServer({
         }
         const contentType = validateAudioContentType(req.headers['content-type']);
         const language = validateSttLanguage(url.searchParams.get('language') ?? undefined);
-        const audioBuffer = await readBinaryBody(req, effectiveLimits.maxAudioBytes);
         const controller = new AbortController();
         const onClose = () => {
           if (!res.writableEnded) {
@@ -362,13 +361,19 @@ export function createBrainServer({
         };
         res.once('close', onClose);
         try {
+          const audioBuffer = await readBinaryBody(req, effectiveLimits.maxAudioBytes);
+          if (controller.signal.aborted || req.destroyed || res.destroyed) {
+            return;
+          }
           const result = await sttProvider.transcribe({
             audioBuffer,
             contentType,
             language,
             signal: controller.signal,
           });
-          writeJson(res, 200, result);
+          if (!res.writableEnded && !res.destroyed) {
+            writeJson(res, 200, result);
+          }
         } finally {
           res.removeListener('close', onClose);
         }
