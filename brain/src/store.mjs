@@ -300,7 +300,7 @@ export class SessionStore {
     const firstAvailable = turn.events.length > 0
       ? turn.events[0].event_id
       : turn.lastEventId;
-    return {
+    const summary = {
       session_id: session.id,
       turn_id: turn.id,
       status: turn.status,
@@ -324,6 +324,10 @@ export class SessionStore {
       stream_url: buildTurnEventsPath(session.id, turn.id),
       snapshot_url: buildTurnSnapshotPath(session.id, turn.id),
     };
+    if (turn.cancellationUnknown) {
+      summary.cancellation_unknown = true;
+    }
+    return summary;
   }
 
   getSessionSnapshot(sessionId) {
@@ -531,6 +535,9 @@ export class SessionStore {
       evictedThroughEventId: 0,
       replayTruncated: false,
       holdsSlot: false,
+      cancellationUnknown: false,
+      cancelPromise: null,
+      runPromise: null,
       abortController: new AbortController(),
       listeners: new Set(),
     };
@@ -550,7 +557,7 @@ export class SessionStore {
       };
     }
 
-    void this._runTurn(session, turn, context);
+    turn.runPromise = this._runTurn(session, turn, context);
 
     return {
       duplicate: false,
@@ -561,6 +568,9 @@ export class SessionStore {
   async _runTurn(session, turn, context) {
     try {
       await this.provider.streamChat({
+        sessionId: session.id,
+        turnId: turn.id,
+        currentText: turn.userText,
         messages: context.messages,
         contextMeta: {
           messageCount: context.messageCount,
@@ -647,6 +657,13 @@ export class SessionStore {
       if (turn.status !== 'running') {
         return;
       }
+      if (error instanceof BrainError && error.code === 'turn_cancelled') {
+        this._cancelTurnRecord(session, turn, error.reason ?? 'interrupted');
+        return;
+      }
+      if (error?.cancellationUnknown === true) {
+        turn.cancellationUnknown = true;
+      }
       this._failTurnRecord(session, turn, error);
     }
   }
@@ -669,6 +686,8 @@ export class SessionStore {
     let fallbackOutcome = 'internal_error';
     if (publicError.code === 'auth_not_configured') {
       fallbackOutcome = 'auth_not_configured';
+    } else if (publicError.code === 'awaiting_approval') {
+      fallbackOutcome = 'awaiting_approval';
     } else if (publicError.code === 'output_limit_exceeded') {
       fallbackOutcome = 'output_limit_exceeded';
     } else if (publicError.code === 'empty_output') {
@@ -689,6 +708,9 @@ export class SessionStore {
     };
     if (publicError.code === 'output_limit_exceeded') {
       eventData.partial_length = turn.assistantText.length;
+    }
+    if (turn.cancellationUnknown) {
+      eventData.cancellation_unknown = true;
     }
     this._emitEvent(session, turn, 'turn.error', eventData);
     this._logTerminalTurn(session, turn);
@@ -721,11 +743,67 @@ export class SessionStore {
   cancelTurn(sessionId, turnId, reason = 'client_cancelled') {
     const session = this._requireSession(sessionId);
     const turn = this._requireTurn(session, turnId);
-    const cancelled = this._cancelTurnRecord(session, turn, reason);
-    return {
-      cancelled,
-      turn: this._turnSummary(session, turn),
-    };
+    if (typeof this.provider.cancelTurn !== 'function') {
+      const cancelled = this._cancelTurnRecord(session, turn, reason);
+      return {
+        cancelled,
+        turn: this._turnSummary(session, turn),
+      };
+    }
+    if (turn.status !== 'running') {
+      return Promise.resolve({
+        cancelled: false,
+        ...(turn.cancellationUnknown ? { cancellation_unknown: true } : {}),
+        turn: this._turnSummary(session, turn),
+      });
+    }
+    if (turn.cancelPromise) {
+      return turn.cancelPromise;
+    }
+    turn.cancelPromise = (async () => {
+      try {
+        const res = await this.provider.cancelTurn({
+          sessionId: session.id,
+          turnId: turn.id,
+        });
+        if (turn.status !== 'running') {
+          return {
+            cancelled: turn.status === 'cancelled',
+            ...(turn.cancellationUnknown ? { cancellation_unknown: true } : {}),
+            turn: this._turnSummary(session, turn),
+          };
+        }
+        if (res && res.status === 'cancelled' && res.cancelled === true) {
+          this._cancelTurnRecord(session, turn, reason);
+          return {
+            cancelled: true,
+            turn: this._turnSummary(session, turn),
+          };
+        }
+        if (res && (res.status === 'completed' || res.status === 'error')) {
+          if (turn.runPromise) {
+            await turn.runPromise;
+          }
+          return {
+            cancelled: turn.status === 'cancelled',
+            ...(turn.cancellationUnknown ? { cancellation_unknown: true } : {}),
+            turn: this._turnSummary(session, turn),
+          };
+        }
+        turn.cancellationUnknown = true;
+        return {
+          cancelled: false,
+          cancellation_unknown: true,
+          turn: {
+            ...this._turnSummary(session, turn),
+            cancellation_unknown: true,
+          },
+        };
+      } finally {
+        turn.cancelPromise = null;
+      }
+    })();
+    return turn.cancelPromise;
   }
 
   /**

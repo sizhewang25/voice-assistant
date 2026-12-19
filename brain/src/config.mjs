@@ -1,3 +1,7 @@
+import {
+  validateRemoteCwd,
+  validateSshTarget,
+} from './codex/ssh_transport.mjs';
 import { BrainError } from './errors.mjs';
 
 export const DEFAULT_HOST = '127.0.0.1';
@@ -213,7 +217,9 @@ function parseIntInRange(rawValue, fallback, min, max, label) {
  * Loads server configuration from explicit environment variables.
  *
  * Defaults bind strictly to loopback 127.0.0.1:8080 and leave the model
- * provider unconfigured unless BOTH OLLAMA_BASE_URL and OLLAMA_MODEL are set.
+ * provider unconfigured unless:
+ * - BRAIN_PROVIDER=codex-ssh with BOTH CODEX_SSH_TARGET and CODEX_REMOTE_CWD, or
+ * - BOTH OLLAMA_BASE_URL and OLLAMA_MODEL are set (with BRAIN_PROVIDER unset or "ollama").
  */
 export function loadConfig(env = process.env) {
   const rawHost = env.BRAIN_HOST ?? env.HOST ?? DEFAULT_HOST;
@@ -225,6 +231,18 @@ export function loadConfig(env = process.env) {
     65535,
     'PORT',
   );
+
+  const rawProvider = typeof env.BRAIN_PROVIDER === 'string'
+    ? env.BRAIN_PROVIDER.trim()
+    : '';
+  if (rawProvider !== '' && rawProvider !== 'ollama' && rawProvider !== 'codex-ssh') {
+    throw new BrainError(
+      'invalid_config',
+      'BRAIN_PROVIDER must be "ollama" or "codex-ssh".',
+      500,
+      false,
+    );
+  }
 
   const rawBaseUrl = typeof env.OLLAMA_BASE_URL === 'string'
     ? env.OLLAMA_BASE_URL.trim()
@@ -261,18 +279,59 @@ export function loadConfig(env = process.env) {
     'OLLAMA_NUM_CTX',
   );
 
+  if (rawProvider === 'codex-ssh') {
+    const rawSshTarget = typeof env.CODEX_SSH_TARGET === 'string'
+      ? env.CODEX_SSH_TARGET
+      : '';
+    const rawRemoteCwd = typeof env.CODEX_REMOTE_CWD === 'string'
+      ? env.CODEX_REMOTE_CWD
+      : '';
+    if (!rawSshTarget || !rawRemoteCwd) {
+      throw new BrainError(
+        'invalid_config',
+        'BRAIN_PROVIDER=codex-ssh requires both CODEX_SSH_TARGET and CODEX_REMOTE_CWD.',
+        500,
+        false,
+      );
+    }
+    const codexSshTarget = validateSshTarget(rawSshTarget);
+    const codexRemoteCwd = validateRemoteCwd(rawRemoteCwd);
+
+    return Object.freeze({
+      host,
+      port,
+      providerType: 'codex-ssh',
+      ollamaBaseUrl: null,
+      ollamaModel: null,
+      ollamaThink,
+      ollamaNumPredict,
+      ollamaNumCtx,
+      codexSshTarget,
+      codexRemoteCwd,
+      providerConfigured: true,
+      limits: Object.freeze({
+        ...DEFAULT_LIMITS,
+        maxConcurrentTurns,
+      }),
+    });
+  }
+
   const ollamaBaseUrl = rawBaseUrl ? parseProviderBaseUrl(rawBaseUrl) : null;
   const ollamaModel = rawModel ? validateModelName(rawModel) : null;
   const providerConfigured = Boolean(ollamaBaseUrl && ollamaModel);
+  const providerType = providerConfigured ? 'ollama' : 'unconfigured';
 
   return Object.freeze({
     host,
     port,
+    providerType,
     ollamaBaseUrl,
     ollamaModel,
     ollamaThink,
     ollamaNumPredict,
     ollamaNumCtx,
+    codexSshTarget: null,
+    codexRemoteCwd: null,
     providerConfigured,
     limits: Object.freeze({
       ...DEFAULT_LIMITS,

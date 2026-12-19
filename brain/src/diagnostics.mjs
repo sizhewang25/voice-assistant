@@ -6,6 +6,7 @@ const MAX_REASON_CHARS = 64;
 const ALLOWED_OUTCOMES = new Set([
   'completed',
   'cancelled',
+  'awaiting_approval',
   'output_limit_exceeded',
   'empty_output',
   'timeout_headers',

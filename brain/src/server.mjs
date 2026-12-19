@@ -1,3 +1,4 @@
+import { createCodexSshProvider } from './codex_ssh_provider.mjs';
 import { loadConfig } from './config.mjs';
 import { createBrainServer } from './http_server.mjs';
 import {
@@ -15,8 +16,28 @@ function main() {
     return;
   }
 
-  const provider = config.providerConfigured
-    ? createOllamaProvider({
+  const writeLog = (entry) => {
+    process.stdout.write(`${JSON.stringify(entry)}\n`);
+  };
+
+  let provider;
+  if (config.providerType === 'codex-ssh') {
+    provider = createCodexSshProvider({
+      target: config.codexSshTarget,
+      remoteCwd: config.codexRemoteCwd,
+      limits: {
+        maxInputLength: config.limits.maxInputLength,
+        maxAssistantChars: config.limits.maxAssistantChars,
+        maxSessions: config.limits.maxSessions,
+        maxRetainedTurnsPerSession: config.limits.maxRetainedTurnsPerSession,
+        maxLineBytes: config.limits.maxUpstreamLineBytes,
+        turnTimeoutMs: config.limits.upstreamTimeoutMs,
+        turnIdleTimeoutMs: config.limits.upstreamIdleTimeoutMs,
+      },
+      onLog: writeLog,
+    });
+  } else if (config.providerType === 'ollama') {
+    provider = createOllamaProvider({
       baseUrl: config.ollamaBaseUrl,
       model: config.ollamaModel,
       think: config.ollamaThink,
@@ -29,27 +50,33 @@ function main() {
       maxLineBytes: config.limits.maxUpstreamLineBytes,
       maxContextMessages: config.limits.maxContextMessages,
       maxContextChars: config.limits.maxContextChars,
-    })
-    : createUnconfiguredProvider();
+    });
+  } else {
+    provider = createUnconfiguredProvider();
+  }
 
   const brain = createBrainServer({
     provider,
     limits: config.limits,
-    onLog: (entry) => {
-      process.stdout.write(`${JSON.stringify(entry)}\n`);
-    },
+    onLog: writeLog,
   });
 
   brain.server.on('error', () => {
     process.stderr.write('Brain server failed to bind or encountered a socket error.\n');
     brain.store.shutdown();
+    if (typeof provider.close === 'function') {
+      void provider.close();
+    }
     process.exitCode = 1;
   });
 
   brain.server.listen(config.port, config.host, () => {
-    const mode = provider.configured
-      ? 'ollama provider configured'
-      : 'unconfigured (returns auth_not_configured)';
+    let mode = 'unconfigured (returns auth_not_configured)';
+    if (config.providerType === 'codex-ssh') {
+      mode = 'codex-ssh provider configured';
+    } else if (provider.configured) {
+      mode = 'ollama provider configured';
+    }
     process.stdout.write(
       `Brain server listening on http://${config.host}:${config.port} (${mode})\n`,
     );
