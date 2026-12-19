@@ -3,6 +3,11 @@ import http from 'node:http';
 import { DEFAULT_LIMITS } from './config.mjs';
 import { BrainError, toErrorResponseBody } from './errors.mjs';
 import { SessionStore } from './store.mjs';
+import {
+  createUnconfiguredSttProvider,
+  validateAudioContentType,
+  validateSttLanguage,
+} from './stt_provider.mjs';
 
 const CURSOR_PATTERN = /^(?:0|[1-9][0-9]*)$/;
 const SESSION_PATH = /^\/v1\/sessions\/([^/]+)$/;
@@ -10,6 +15,63 @@ const TURNS_PATH = /^\/v1\/sessions\/([^/]+)\/turns$/;
 const TURN_SNAPSHOT_PATH = /^\/v1\/sessions\/([^/]+)\/turns\/([^/]+)$/;
 const TURN_EVENTS_PATH = /^\/v1\/sessions\/([^/]+)\/turns\/([^/]+)\/events$/;
 const TURN_CANCEL_PATH = /^\/v1\/sessions\/([^/]+)\/turns\/([^/]+)\/cancel$/;
+const STT_TRANSCRIPTIONS_PATH = '/v1/stt/transcriptions';
+
+function readBinaryBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        fail(
+          new BrainError(
+            'payload_too_large',
+            `Audio payload exceeds the ${maxBytes}-byte limit.`,
+            413,
+            false,
+          ),
+        );
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) {
+        return;
+      }
+      if (totalBytes === 0) {
+        fail(
+          new BrainError(
+            'invalid_request',
+            'Audio payload must be non-empty.',
+            400,
+            false,
+          ),
+        );
+        return;
+      }
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+
+    req.on('error', () => {
+      fail(new BrainError('invalid_request', 'Failed to read audio request body.', 400, false));
+    });
+  });
+}
 
 function writeJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -226,6 +288,7 @@ const TURN_BODY_KEYS = new Set(['turn_id', 'text']);
  */
 export function createBrainServer({
   provider,
+  sttProvider = createUnconfiguredSttProvider(),
   limits = DEFAULT_LIMITS,
   clock = () => Date.now(),
   onLog = () => {},
@@ -256,6 +319,7 @@ export function createBrainServer({
         writeJson(res, 200, {
           status: 'ok',
           provider_configured: Boolean(provider.configured),
+          stt_configured: Boolean(sttProvider.configured),
           limits: {
             max_input_length: effectiveLimits.maxInputLength,
             max_assistant_chars: effectiveLimits.maxAssistantChars,
@@ -268,11 +332,51 @@ export function createBrainServer({
             upstream_header_timeout_ms: effectiveLimits.upstreamHeaderTimeoutMs,
             upstream_first_content_timeout_ms: effectiveLimits.upstreamFirstContentTimeoutMs,
             upstream_idle_timeout_ms: effectiveLimits.upstreamIdleTimeoutMs,
+            stt_timeout_ms: effectiveLimits.sttTimeoutMs,
+            max_audio_bytes: effectiveLimits.maxAudioBytes,
             session_ttl_ms: effectiveLimits.sessionTtlMs,
             max_replay_events_per_turn: effectiveLimits.maxReplayEventsPerTurn,
             max_request_body_bytes: effectiveLimits.maxRequestBodyBytes,
           },
         });
+        return;
+      }
+
+      if (pathname === STT_TRANSCRIPTIONS_PATH) {
+        if (method !== 'POST') {
+          throw new BrainError(
+            'method_not_allowed',
+            'Method not allowed for /v1/stt/transcriptions.',
+            405,
+            false,
+          );
+        }
+        const contentType = validateAudioContentType(req.headers['content-type']);
+        const language = validateSttLanguage(url.searchParams.get('language') ?? undefined);
+        const controller = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) {
+            controller.abort();
+          }
+        };
+        res.once('close', onClose);
+        try {
+          const audioBuffer = await readBinaryBody(req, effectiveLimits.maxAudioBytes);
+          if (controller.signal.aborted || res.destroyed || res.writableEnded) {
+            return;
+          }
+          const result = await sttProvider.transcribe({
+            audioBuffer,
+            contentType,
+            language,
+            signal: controller.signal,
+          });
+          if (!res.writableEnded && !res.destroyed) {
+            writeJson(res, 200, result);
+          }
+        } finally {
+          res.removeListener('close', onClose);
+        }
         return;
       }
 

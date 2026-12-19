@@ -114,7 +114,7 @@ test('loadConfig sets exact upstream generation budgets and validates bounded ov
   assert.equal(defaults.limits.maxContextMessages, 16);
   assert.equal(defaults.limits.maxContextChars, 4000);
   assert.equal(defaults.limits.upstreamTimeoutMs, 60000);
-  assert.equal(defaults.limits.upstreamHeaderTimeoutMs, 10000);
+  assert.equal(defaults.limits.upstreamHeaderTimeoutMs, 25000);
   assert.equal(defaults.limits.upstreamFirstContentTimeoutMs, 30000);
   assert.equal(defaults.limits.upstreamIdleTimeoutMs, 15000);
   assert.equal(defaults.limits.maxConcurrentTurns, 1);
