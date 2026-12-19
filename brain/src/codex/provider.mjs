@@ -243,6 +243,37 @@ export function createCodexProvider({
     }
   };
 
+  const initiateShutdown = (triggerReason = 'explicit_close') => {
+    if (!closePromise) {
+      closePromise = closeInternal(triggerReason);
+    }
+    return closePromise;
+  };
+
+  const handleBridgeClosed = (closedBridge, info) => {
+    if (bridge !== closedBridge) {
+      return;
+    }
+    const reason = typeof info?.reason === 'string' ? info.reason : 'transport_closed';
+    if (!closing && !closed) {
+      emitBridgeEventSafe(onBridgeEvent, {
+        session_id: null,
+        turn_id: null,
+        event_id: null,
+        type: 'codex.transport_closed',
+        data: Object.freeze({
+          reason,
+          closing_supervisor: true,
+        }),
+      });
+    }
+    const shutdown = initiateShutdown(reason);
+    // Prevent unhandled rejection when triggered asynchronously with no caller awaiting close().
+    // The rejection remains stored on closePromise for explicit close(), and a sanitized
+    // codex.supervisor_cleanup_error event is emitted immediately by closeInternal().
+    shutdown.catch(() => {});
+  };
+
   const ensureReady = async () => {
     if (!runtimeConfigured) {
       throw buildUnavailableError();
@@ -292,7 +323,11 @@ export function createCodexProvider({
       }
 
       if (closing || closed) {
-        await createdSupervisor.close();
+        try {
+          await initiateShutdown('closed_during_startup');
+        } catch {
+          // Cleanup error is surfaced via closePromise and codex.supervisor_cleanup_error.
+        }
         throw new BrainError(
           'provider_unavailable',
           'Codex provider closed during startup.',
@@ -309,6 +344,13 @@ export function createCodexProvider({
         clock,
       });
       bridge = createdBridge;
+
+      // Subscribe immediately before initialize() so any fatal bridge closure
+      // (including idle after initialize, with no active streamChat) triggers
+      // one idempotent bounded own-supervisor shutdown.
+      void createdBridge.whenClosed.then((info) => {
+        handleBridgeClosed(createdBridge, info);
+      });
 
       let initTimer = null;
       try {
@@ -333,13 +375,33 @@ export function createCodexProvider({
         ]);
       } catch (err) {
         createdBridge.dispose();
-        await createdSupervisor.close();
         closed = true;
+        try {
+          await initiateShutdown('initialize_failed');
+        } catch (cleanupErr) {
+          if (err && typeof err === 'object') {
+            err.cleanupError = cleanupErr;
+          }
+        }
         throw err;
       } finally {
         if (initTimer !== null) {
           clearTimeout(initTimer);
         }
+      }
+
+      if (closing || closed || createdBridge.closed) {
+        try {
+          await initiateShutdown('closed_during_initialize');
+        } catch {
+          // Cleanup error is surfaced via closePromise and codex.supervisor_cleanup_error.
+        }
+        throw new BrainError(
+          'provider_unavailable',
+          'Codex transport closed during initialization.',
+          502,
+          false,
+        );
       }
 
       return createdBridge;
@@ -357,27 +419,40 @@ export function createCodexProvider({
     return tracked;
   };
 
-  const closeInternal = async () => {
+  const closeInternal = async (closeTriggerReason = 'explicit_close') => {
     closing = true;
     closed = true;
 
     let timer = null;
+    let timedOut = false;
+    let firstError = null;
+    let supervisorResult = null;
     const boundedWork = (async () => {
       if (bridge) {
-        bridge.dispose();
+        try {
+          bridge.dispose();
+        } catch (err) {
+          firstError ??= err;
+        }
       }
       if (pendingInterrupts.size > 0) {
         await Promise.allSettled(Array.from(pendingInterrupts));
       }
       if (supervisor) {
-        await supervisor.close();
+        try {
+          supervisorResult = await supervisor.close();
+        } catch (err) {
+          firstError ??= err;
+        }
       }
     })();
+    // Prevent unhandled rejection if boundedWork rejects after closeTimeoutMs expires.
+    boundedWork.catch(() => {});
 
-    await Promise.race([
-      boundedWork,
+    const raceOutcome = await Promise.race([
+      boundedWork.then(() => 'done'),
       new Promise((resolve) => {
-        timer = setTimeout(resolve, closeTimeoutMs);
+        timer = setTimeout(() => resolve('timeout'), closeTimeoutMs);
         if (typeof timer.unref === 'function') {
           timer.unref();
         }
@@ -387,7 +462,78 @@ export function createCodexProvider({
     if (timer !== null) {
       clearTimeout(timer);
     }
+    if (raceOutcome === 'timeout') {
+      timedOut = true;
+      const timeoutErr = new BrainError(
+        'provider_unavailable',
+        'Codex supervisor shutdown timed out.',
+        504,
+        false,
+      );
+      timeoutErr.reason = 'close_timeout';
+      firstError ??= timeoutErr;
+    } else if (
+      supervisor &&
+      !firstError &&
+      supervisorResult &&
+      (supervisorResult.exited === false || supervisorResult.cwd_removed === false)
+    ) {
+      const incompleteErr = new BrainError(
+        'provider_unavailable',
+        'Codex supervisor shutdown did not complete cleanly.',
+        502,
+        false,
+      );
+      incompleteErr.reason = supervisorResult.exited === false
+        ? 'child_not_exited'
+        : 'cwd_cleanup_failed';
+      firstError = incompleteErr;
+    }
+
     activeHandlers.clear();
+
+    const result = Object.freeze({
+      closed: true,
+      trigger: closeTriggerReason,
+      exited: supervisorResult ? Boolean(supervisorResult.exited) : !supervisor,
+      cwd_removed: supervisorResult ? Boolean(supervisorResult.cwd_removed) : !supervisor,
+      signal_used: supervisorResult?.signal_used ?? null,
+      timed_out: timedOut,
+      error_code: firstError instanceof BrainError
+        ? firstError.code
+        : (firstError ? 'provider_unavailable' : null),
+      error_reason: firstError?.reason ?? null,
+    });
+
+    if (firstError) {
+      emitBridgeEventSafe(onBridgeEvent, {
+        session_id: null,
+        turn_id: null,
+        event_id: null,
+        type: 'codex.supervisor_cleanup_error',
+        data: Object.freeze({
+          trigger: closeTriggerReason,
+          code: result.error_code,
+          message: firstError instanceof BrainError
+            ? firstError.message
+            : 'Codex supervisor cleanup failed.',
+          reason: result.error_reason,
+          exited: result.exited,
+          cwd_removed: result.cwd_removed,
+          timed_out: timedOut,
+        }),
+      });
+      throw firstError;
+    }
+
+    emitBridgeEventSafe(onBridgeEvent, {
+      session_id: null,
+      turn_id: null,
+      event_id: null,
+      type: 'codex.supervisor_cleanup',
+      data: result,
+    });
+    return result;
   };
 
   return Object.freeze({
@@ -422,10 +568,7 @@ export function createCodexProvider({
     },
 
     async close() {
-      if (!closePromise) {
-        closePromise = closeInternal();
-      }
-      return closePromise;
+      return initiateShutdown('explicit_close');
     },
 
     async streamChat({

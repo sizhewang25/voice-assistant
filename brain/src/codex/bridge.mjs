@@ -205,12 +205,14 @@ export function createCodexStdioBridge({
 
   let state = 'idle'; // 'idle' | 'initializing' | 'ready' | 'closed'
   let closed = false;
+  let closeInfo = null;
   let listenersAttached = false;
   let initPromise = null;
   let serverInfo = null;
   let nextRequestId = 1;
   let connectionEventId = 0;
 
+  const closedDeferred = createDeferred();
   const pendingRequests = new Map(); // id -> { method, timer, resolve, reject }
   const sessions = new Map(); // sessionId -> sessionRecord
   const threadToSession = new Map(); // threadId -> sessionId
@@ -435,6 +437,66 @@ export function createCodexStdioBridge({
     return true;
   };
 
+  const lockSessionUncertainty = (session, {
+    reason,
+    turnId = null,
+    nativeTurnId = null,
+    clearableBy = 'none',
+  }) => {
+    const current = session.uncertainty;
+    if (session.threadUncertain && !current) {
+      // Untracked/unrelated uncertainty already present; never downgrade it.
+      return;
+    }
+    if (current && current.clearableBy === 'none') {
+      // Non-clearable lock (process loss, unknown submit, timeout, etc.) is sticky.
+      session.threadUncertain = true;
+      return;
+    }
+    if (
+      current &&
+      clearableBy !== 'none' &&
+      (current.turnId !== turnId || current.nativeTurnId !== nativeTurnId)
+    ) {
+      // Different turn owns the existing uncertainty lock; never overwrite it.
+      session.threadUncertain = true;
+      return;
+    }
+    session.threadUncertain = true;
+    session.uncertainty = Object.freeze({
+      reason,
+      turnId,
+      nativeTurnId,
+      clearableBy,
+    });
+  };
+
+  const canClearSessionUncertainty = (session, turn, expectedClearableBy, nativeTurnId) => {
+    if (closed || !session.threadUncertain) {
+      return false;
+    }
+    const current = session.uncertainty;
+    if (!current || current.clearableBy !== expectedClearableBy) {
+      return false;
+    }
+    if (session.activeTurnId !== turn.id) {
+      return false;
+    }
+    if (!turn.nativeTurnId || !nativeTurnId || turn.nativeTurnId !== nativeTurnId) {
+      return false;
+    }
+    return current.turnId === turn.id && current.nativeTurnId === turn.nativeTurnId;
+  };
+
+  const clearSessionUncertainty = (session, turn, expectedClearableBy, nativeTurnId) => {
+    if (!canClearSessionUncertainty(session, turn, expectedClearableBy, nativeTurnId)) {
+      return false;
+    }
+    session.threadUncertain = false;
+    session.uncertainty = null;
+    return true;
+  };
+
   const resetIdleTimer = (session, turn) => {
     if (turn.finalized || closed) {
       return;
@@ -447,7 +509,12 @@ export function createCodexStdioBridge({
       if (turn.finalized) {
         return;
       }
-      session.threadUncertain = true;
+      lockSessionUncertainty(session, {
+        reason: 'timeout_idle',
+        turnId: turn.id,
+        nativeTurnId: turn.nativeTurnId,
+        clearableBy: 'none',
+      });
       finalizeTurn(session, turn, {
         status: 'uncertain',
         outcome: 'timeout_idle',
@@ -470,7 +537,12 @@ export function createCodexStdioBridge({
       if (turn.finalized) {
         return;
       }
-      session.threadUncertain = true;
+      lockSessionUncertainty(session, {
+        reason: 'timeout_total',
+        turnId: turn.id,
+        nativeTurnId: turn.nativeTurnId,
+        clearableBy: 'none',
+      });
       finalizeTurn(session, turn, {
         status: 'uncertain',
         outcome: 'timeout_total',
@@ -540,8 +612,8 @@ export function createCodexStdioBridge({
         turn.nativeTerminalConfirmed = true;
         turn.nativeTerminalStatus = validated.status;
         if (session.activeTurnId === turn.id) {
+          clearSessionUncertainty(session, turn, 'output_limit_terminal', validated.turnId);
           session.activeTurnId = null;
-          session.threadUncertain = false;
         }
         session.lastAccessAt = clock();
         emitRaw(session, turn.id, 'codex.turn_reconciled', {
@@ -591,7 +663,12 @@ export function createCodexStdioBridge({
         if (needsNativeTermination) {
           turn.awaitingNativeTerminal = true;
           turn.nativeTerminalDeferred = createDeferred();
-          session.threadUncertain = true;
+          lockSessionUncertainty(session, {
+            reason: 'output_limit_awaiting_terminal',
+            turnId: turn.id,
+            nativeTurnId: turn.nativeTurnId,
+            clearableBy: 'output_limit_terminal',
+          });
         }
         finalizeTurn(session, turn, {
           status: 'error',
@@ -686,6 +763,24 @@ export function createCodexStdioBridge({
         return;
       }
 
+      const isMatchingTerminal = Boolean(
+        turn.nativeTurnId &&
+        validated.turnId === turn.nativeTurnId &&
+        (
+          validated.status === 'completed' ||
+          validated.status === 'interrupted' ||
+          validated.status === 'failed'
+        ),
+      );
+      const clearedCancelUncertainty = isMatchingTerminal
+        ? clearSessionUncertainty(
+          session,
+          turn,
+          'ordinary_cancel_terminal',
+          validated.turnId,
+        )
+        : false;
+
       if (validated.status === 'completed') {
         if (turn.assistantText.length === 0) {
           finalizeTurn(session, turn, {
@@ -697,12 +792,19 @@ export function createCodexStdioBridge({
               retryable: false,
             },
           });
-          return;
+        } else {
+          finalizeTurn(session, turn, {
+            status: 'completed',
+            outcome: 'completed',
+          });
         }
-        finalizeTurn(session, turn, {
-          status: 'completed',
-          outcome: 'completed',
-        });
+        if (clearedCancelUncertainty) {
+          emitRaw(session, turn.id, 'codex.turn_reconciled', {
+            native_status: validated.status,
+            outcome: turn.outcome,
+            thread_uncertain: session.threadUncertain,
+          });
+        }
         return;
       }
 
@@ -712,6 +814,13 @@ export function createCodexStdioBridge({
           outcome: 'cancelled',
           reason: 'interrupted',
         });
+        if (clearedCancelUncertainty) {
+          emitRaw(session, turn.id, 'codex.turn_reconciled', {
+            native_status: validated.status,
+            outcome: turn.outcome,
+            thread_uncertain: session.threadUncertain,
+          });
+        }
         return;
       }
 
@@ -727,6 +836,13 @@ export function createCodexStdioBridge({
           },
           reason: normalized.reason,
         });
+        if (clearedCancelUncertainty) {
+          emitRaw(session, turn.id, 'codex.turn_reconciled', {
+            native_status: validated.status,
+            outcome: turn.outcome,
+            thread_uncertain: session.threadUncertain,
+          });
+        }
         return;
       }
 
@@ -763,7 +879,12 @@ export function createCodexStdioBridge({
       buf.bytes + itemBytes > effectiveLimits.maxEarlyNotificationBytes
     ) {
       earlyBuffers.delete(threadId);
-      session.threadUncertain = true;
+      lockSessionUncertainty(session, {
+        reason: 'early_buffer_overflow',
+        turnId: activeTurn.id,
+        nativeTurnId: activeTurn.nativeTurnId,
+        clearableBy: 'none',
+      });
       finalizeTurn(session, activeTurn, {
         status: 'uncertain',
         outcome: 'upstream_error',
@@ -942,6 +1063,11 @@ export function createCodexStdioBridge({
     }
     closed = true;
     state = 'closed';
+    closeInfo = Object.freeze({
+      closed: true,
+      reason,
+      message: errMessage,
+    });
 
     if (listenersAttached) {
       listenersAttached = false;
@@ -971,7 +1097,12 @@ export function createCodexStdioBridge({
     for (const session of sessions.values()) {
       for (const turn of session.turns.values()) {
         if (!turn.finalized) {
-          session.threadUncertain = true;
+          lockSessionUncertainty(session, {
+            reason,
+            turnId: turn.id,
+            nativeTurnId: turn.nativeTurnId,
+            clearableBy: 'none',
+          });
           finalizeTurn(session, turn, {
             status: 'uncertain',
             outcome: 'upstream_error',
@@ -984,7 +1115,12 @@ export function createCodexStdioBridge({
             cancellationUnknown: true,
           });
         } else if (turn.awaitingNativeTerminal) {
-          session.threadUncertain = true;
+          lockSessionUncertainty(session, {
+            reason,
+            turnId: turn.id,
+            nativeTurnId: turn.nativeTurnId,
+            clearableBy: 'none',
+          });
           turn.awaitingNativeTerminal = false;
           if (turn.nativeTerminalDeferred) {
             turn.nativeTerminalDeferred.resolve({
@@ -996,6 +1132,8 @@ export function createCodexStdioBridge({
         }
       }
     }
+
+    closedDeferred.resolve(closeInfo);
   };
 
   const onStdoutData = (chunk) => {
@@ -1212,6 +1350,7 @@ export function createCodexStdioBridge({
       lastEventId: 0,
       activeTurnId: null,
       threadUncertain: false,
+      uncertainty: null,
       turns: new Map(),
       turnOrder: [],
     };
@@ -1376,8 +1515,13 @@ export function createCodexStdioBridge({
         });
       }
 
-      if (raceResult.kind === 'ack_error') {
-        session.threadUncertain = true;
+      if (raceResult.kind === 'ack_error' && !raceResult.err?.timedOut) {
+        lockSessionUncertainty(session, {
+          reason: 'output_limit_interrupt_failed',
+          turnId: turn.id,
+          nativeTurnId: turn.nativeTurnId,
+          clearableBy: 'output_limit_terminal',
+        });
         const safeErr = Object.freeze({
           code: raceResult.err instanceof BrainError ? raceResult.err.code : 'provider_unavailable',
           message: 'Failed to interrupt turn after output limit exceeded.',
@@ -1408,7 +1552,12 @@ export function createCodexStdioBridge({
         });
       }
 
-      session.threadUncertain = true;
+      lockSessionUncertainty(session, {
+        reason: turn.interruptAcked ? 'output_limit_terminal_timeout' : 'output_limit_interrupt_timeout',
+        turnId: turn.id,
+        nativeTurnId: turn.nativeTurnId,
+        clearableBy: 'output_limit_terminal',
+      });
       turn.interruptTimedOut = true;
       emitRaw(session, turn.id, 'codex.interrupt_unconfirmed', {
         reason: turn.interruptAcked ? 'terminal_timeout' : 'interrupt_timeout',
@@ -1577,8 +1726,13 @@ export function createCodexStdioBridge({
           });
         }
 
-        if (outcome.kind === 'ack_error') {
-          session.threadUncertain = true;
+        if (outcome.kind === 'ack_error' && !outcome.err?.timedOut) {
+          lockSessionUncertainty(session, {
+            reason: 'interrupt_failed',
+            turnId: turn.id,
+            nativeTurnId: turn.nativeTurnId,
+            clearableBy: 'ordinary_cancel_terminal',
+          });
           return Object.freeze({
             session_id: session.id,
             turn_id: turn.id,
@@ -1596,7 +1750,12 @@ export function createCodexStdioBridge({
           });
         }
 
-        session.threadUncertain = true;
+        lockSessionUncertainty(session, {
+          reason: turn.interruptAcked ? 'terminal_timeout' : 'interrupt_timeout',
+          turnId: turn.id,
+          nativeTurnId: turn.nativeTurnId,
+          clearableBy: 'ordinary_cancel_terminal',
+        });
         return Object.freeze({
           session_id: session.id,
           turn_id: turn.id,
@@ -1620,6 +1779,10 @@ export function createCodexStdioBridge({
 
     get closed() {
       return closed;
+    },
+
+    get whenClosed() {
+      return closedDeferred.promise;
     },
 
     get serverInfo() {
@@ -1887,7 +2050,12 @@ export function createCodexStdioBridge({
         const explicitlyRejected = err?.notSent === true || typeof err?.rpcCode === 'number';
         const isUncertain = !explicitlyRejected;
         if (isUncertain) {
-          session.threadUncertain = true;
+          lockSessionUncertainty(session, {
+            reason: err?.timedOut ? 'submit_timeout' : 'transport_closed',
+            turnId: turn.id,
+            nativeTurnId: null,
+            clearableBy: 'none',
+          });
           finalizeTurn(session, turn, {
             status: 'uncertain',
             outcome: err?.outcome ?? 'upstream_error',
@@ -1931,7 +2099,12 @@ export function createCodexStdioBridge({
         validatedTurn = validateTurnPayload(result?.turn);
       } catch {
         earlyBuffers.delete(session.threadId);
-        session.threadUncertain = true;
+        lockSessionUncertainty(session, {
+          reason: 'invalid_turn_start_response',
+          turnId: turn.id,
+          nativeTurnId: null,
+          clearableBy: 'none',
+        });
         finalizeTurn(session, turn, {
           status: 'uncertain',
           outcome: 'upstream_error',
@@ -2039,6 +2212,7 @@ export function createCodexStdioBridge({
         thread_id: session.threadId,
         active_turn_id: session.activeTurnId,
         thread_uncertain: session.threadUncertain,
+        uncertainty_reason: session.uncertainty?.reason ?? null,
         last_event_id: session.lastEventId,
         turns: session.turnOrder.map((id) => buildTurnSummary(session, session.turns.get(id))),
       });

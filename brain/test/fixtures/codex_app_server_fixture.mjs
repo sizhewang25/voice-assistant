@@ -20,6 +20,10 @@ function parseFixtureArgs(rawArgs) {
     versionExitCode: 0,
     ignoreSigterm: false,
     cancelDelayMs: 60,
+    lateTerminalMs: 0,
+    lateTerminalStatus: 'interrupted',
+    oversizeBytes: 2048,
+    idleFaultDelayMs: 30,
     metaFile: null,
   };
   const forwarded = [];
@@ -41,6 +45,14 @@ function parseFixtureArgs(rawArgs) {
         opts.ignoreSigterm = true;
       } else if (arg.startsWith('--fixture-cancel-delay-ms=')) {
         opts.cancelDelayMs = Number.parseInt(arg.slice('--fixture-cancel-delay-ms='.length), 10) || 0;
+      } else if (arg.startsWith('--fixture-late-terminal-ms=')) {
+        opts.lateTerminalMs = Number.parseInt(arg.slice('--fixture-late-terminal-ms='.length), 10) || 0;
+      } else if (arg.startsWith('--fixture-late-terminal-status=')) {
+        opts.lateTerminalStatus = arg.slice('--fixture-late-terminal-status='.length);
+      } else if (arg.startsWith('--fixture-oversize-bytes=')) {
+        opts.oversizeBytes = Number.parseInt(arg.slice('--fixture-oversize-bytes='.length), 10) || 2048;
+      } else if (arg.startsWith('--fixture-idle-fault-delay-ms=')) {
+        opts.idleFaultDelayMs = Number.parseInt(arg.slice('--fixture-idle-fault-delay-ms='.length), 10) || 30;
       } else if (arg.startsWith('--fixture-meta-file=')) {
         opts.metaFile = arg.slice('--fixture-meta-file='.length);
       }
@@ -202,8 +214,38 @@ function main() {
     crlfDelay: Infinity,
   });
 
-  if (opts.ignoreSigterm) {
-    // Keep the process alive after stdin EOF so SIGKILL escalation is exercised deterministically.
+  const keepAliveOnStdinClose = opts.ignoreSigterm ||
+    opts.mode === 'malformed_on_init' ||
+    opts.mode === 'malformed_on_turn' ||
+    opts.mode === 'oversize_on_turn' ||
+    opts.mode === 'stdout_end_on_turn' ||
+    opts.mode === 'malformed_idle_after_turn' ||
+    opts.mode === 'oversize_idle_after_turn' ||
+    opts.mode === 'stdout_end_idle_after_turn';
+
+  const emitFatalTransportFault = (kind) => {
+    logMeta({ event: 'fatal_fault', kind, pid: process.pid });
+    if (kind === 'malformed') {
+      process.stdout.write('malformed JSON\n');
+    } else if (kind === 'oversize') {
+      process.stdout.write(`${'x'.repeat(opts.oversizeBytes)}\n`);
+    } else if (kind === 'stdout_end') {
+      try {
+        process.stdout.destroy();
+      } catch {
+        // Ignore destroy errors and still close fd 1 below.
+      } finally {
+        try {
+          fs.closeSync(1);
+        } catch {
+          // Ignore if stdout fd is already closed.
+        }
+      }
+    }
+  };
+
+  if (keepAliveOnStdinClose) {
+    // Keep the process alive independently so supervisor teardown/reaping is exercised deterministically.
     setInterval(() => {}, 1000);
   }
 
@@ -211,7 +253,7 @@ function main() {
     for (const turnId of activeTurns.keys()) {
       clearTurnTimers(turnId);
     }
-    if (opts.ignoreSigterm) {
+    if (keepAliveOnStdinClose) {
       return;
     }
     process.exit(0);
@@ -241,6 +283,10 @@ function main() {
     if (frame.method === 'initialize') {
       if (opts.mode === 'hang_start') {
         logMeta({ event: 'hang_start', pid: process.pid });
+        return;
+      }
+      if (opts.mode === 'malformed_on_init') {
+        emitFatalTransportFault('malformed');
         return;
       }
       sendFrame({
@@ -298,6 +344,21 @@ function main() {
 
       if (opts.mode === 'turn_start_timeout') {
         // Intentionally never respond to turn/start.
+        return;
+      }
+
+      if (opts.mode === 'malformed_on_turn') {
+        emitFatalTransportFault('malformed');
+        return;
+      }
+
+      if (opts.mode === 'oversize_on_turn') {
+        emitFatalTransportFault('oversize');
+        return;
+      }
+
+      if (opts.mode === 'stdout_end_on_turn') {
+        emitFatalTransportFault('stdout_end');
         return;
       }
 
@@ -383,7 +444,7 @@ function main() {
           method: 'item/agentMessage/delta',
           params: { threadId, turnId, itemId: `m_${turnCounter}`, delta: 'partial' },
         });
-        if (opts.mode === 'cancel_wait_terminal' && turnCounter > 1) {
+        if (turnCounter > 1 && (opts.mode === 'cancel_wait_terminal' || opts.lateTerminalMs > 0)) {
           sendFrame({
             method: 'item/agentMessage/delta',
             params: { threadId, turnId, itemId: `m_${turnCounter}`, delta: '-next' },
@@ -451,6 +512,14 @@ function main() {
         params: { threadId, turn: makeTurn(turnId, 'completed') },
       });
       activeTurns.delete(turnId);
+
+      if (opts.mode === 'malformed_idle_after_turn') {
+        setTimeout(() => emitFatalTransportFault('malformed'), opts.idleFaultDelayMs);
+      } else if (opts.mode === 'oversize_idle_after_turn') {
+        setTimeout(() => emitFatalTransportFault('oversize'), opts.idleFaultDelayMs);
+      } else if (opts.mode === 'stdout_end_idle_after_turn') {
+        setTimeout(() => emitFatalTransportFault('stdout_end'), opts.idleFaultDelayMs);
+      }
       return;
     }
 
@@ -459,11 +528,32 @@ function main() {
       const turnId = frame.params?.turnId;
       logMeta({ event: 'interrupt', thread_id: threadId, turn_id: turnId });
 
+      const scheduleLateTerminal = (delayMs, status) => {
+        const timer = setTimeout(() => {
+          clearTurnTimers(turnId);
+          activeTurns.delete(turnId);
+          const err = status === 'failed'
+            ? { codexErrorInfo: 'internalServerError', message: 'synthetic_late_fail' }
+            : null;
+          sendFrame({
+            method: 'turn/completed',
+            params: { threadId, turn: makeTurn(turnId, status, err) },
+          });
+        }, delayMs);
+        const entry = activeTurns.get(turnId);
+        if (entry) {
+          entry.timers.push(timer);
+        }
+      };
+
       if (opts.mode === 'cancel_fail') {
         sendFrame({
           id: frame.id,
           error: { code: -32603, message: 'synthetic interrupt failure' },
         });
+        if (opts.lateTerminalMs > 0) {
+          scheduleLateTerminal(opts.lateTerminalMs, opts.lateTerminalStatus);
+        }
         return;
       }
 
@@ -471,22 +561,14 @@ function main() {
       sendFrame({ id: frame.id, result: {} });
 
       if (opts.mode === 'cancel_ack_only' || opts.mode === 'output_limit_ack_only') {
-        // Deliberately do NOT send turn/completed.
+        if (opts.mode === 'cancel_ack_only' && opts.lateTerminalMs > 0) {
+          scheduleLateTerminal(opts.lateTerminalMs, opts.lateTerminalStatus);
+        }
+        // Otherwise deliberately do NOT send turn/completed.
         return;
       }
 
-      const timer = setTimeout(() => {
-        clearTurnTimers(turnId);
-        activeTurns.delete(turnId);
-        sendFrame({
-          method: 'turn/completed',
-          params: { threadId, turn: makeTurn(turnId, 'interrupted') },
-        });
-      }, opts.cancelDelayMs);
-      const entry = activeTurns.get(turnId);
-      if (entry) {
-        entry.timers.push(timer);
-      }
+      scheduleLateTerminal(opts.cancelDelayMs, 'interrupted');
     }
   });
 }

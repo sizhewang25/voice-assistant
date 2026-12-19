@@ -89,6 +89,18 @@ function createFixtureBinary(t, opts = {}) {
   if (opts.cancelDelayMs !== undefined) {
     flags.push(`--fixture-cancel-delay-ms=${opts.cancelDelayMs}`);
   }
+  if (opts.lateTerminalMs !== undefined) {
+    flags.push(`--fixture-late-terminal-ms=${opts.lateTerminalMs}`);
+  }
+  if (opts.lateTerminalStatus !== undefined) {
+    flags.push(`--fixture-late-terminal-status=${opts.lateTerminalStatus}`);
+  }
+  if (opts.oversizeBytes !== undefined) {
+    flags.push(`--fixture-oversize-bytes=${opts.oversizeBytes}`);
+  }
+  if (opts.idleFaultDelayMs !== undefined) {
+    flags.push(`--fixture-idle-fault-delay-ms=${opts.idleFaultDelayMs}`);
+  }
 
   const execArgs = [
     shSingleQuote(process.execPath),
@@ -1135,5 +1147,375 @@ test('immediate close during version probe/start and repeat close reap children 
     assert.equal(sup.state, 'closed');
     assert.equal(fs.existsSync(capturedCwd), false);
     assert.equal(isPidAlive(capturedChild.pid), false);
+  }
+});
+
+test('provider reconciles late terminal after ordinary interrupt ACK failure and timeout, then allows next turn', async (t) => {
+  const cases = [
+    {
+      name: 'cancel_fail_late_interrupted',
+      mode: 'cancel_fail',
+      interruptTimeoutMs: 500,
+      lateTerminalMs: 120,
+      lateTerminalStatus: 'interrupted',
+    },
+    {
+      name: 'cancel_timeout_late_interrupted',
+      mode: 'cancel_ack_only',
+      interruptTimeoutMs: 50,
+      lateTerminalMs: 220,
+      lateTerminalStatus: 'interrupted',
+    },
+  ];
+
+  for (const tc of cases) {
+    const fix = createFixtureBinary(t, {
+      mode: tc.mode,
+      lateTerminalMs: tc.lateTerminalMs,
+      lateTerminalStatus: tc.lateTerminalStatus,
+    });
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      limits: { interruptTimeoutMs: tc.interruptTimeoutMs },
+    });
+    const brain = await startBrain({ provider });
+    t.after(() => brain.close());
+
+    const s1 = JSON.parse((await httpRequest(brain.baseUrl, '/v1/sessions', { method: 'POST' })).text);
+    const s2 = JSON.parse((await httpRequest(brain.baseUrl, '/v1/sessions', { method: 'POST' })).text);
+
+    await httpRequest(brain.baseUrl, `/v1/sessions/${s1.session_id}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turn_id: 't1', text: 'hold' }),
+    });
+    await fix.waitForMeta((m) => m.event === 'turn_start', 2000);
+    await waitForCondition(async () => {
+      const snap = JSON.parse(
+        (await httpRequest(brain.baseUrl, `/v1/sessions/${s1.session_id}/turns/t1`)).text,
+      );
+      return snap.assistant_text === 'partial' ? snap : null;
+    }, 2000);
+
+    await httpRequest(brain.baseUrl, `/v1/sessions/${s1.session_id}/turns/t1/cancel`, { method: 'POST' });
+    const uncertainOcc = await waitForCondition(() => {
+      const occ = provider.getOccupancy();
+      return occ.uncertain_sessions === 1 ? occ : null;
+    }, 2000);
+    assert.ok(uncertainOcc, `${tc.name}: expected uncertain occupancy before late terminal`);
+
+    // Next turn on another session MUST be blocked while uncertain.
+    await httpRequest(brain.baseUrl, `/v1/sessions/${s2.session_id}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turn_id: 'blocked', text: 'wait' }),
+    });
+    const blockedSnap = await waitForCondition(async () => {
+      const snap = JSON.parse(
+        (await httpRequest(brain.baseUrl, `/v1/sessions/${s2.session_id}/turns/blocked`)).text,
+      );
+      return snap.status !== 'running' ? snap : null;
+    }, 2000);
+    assert.equal(blockedSnap.status, 'error');
+    assert.equal(blockedSnap.error.code, 'turn_conflict');
+    assert.equal(fix.readMeta().filter((m) => m.event === 'turn_start').length, 1);
+
+    // Late authoritative interrupted terminal clears uncertainty and permits next turn.
+    const clearedOcc = await waitForCondition(() => {
+      const occ = provider.getOccupancy();
+      return !occ.occupied ? occ : null;
+    }, 2000);
+    assert.ok(clearedOcc, `${tc.name}: expected occupancy to clear after late terminal`);
+
+    await httpRequest(brain.baseUrl, `/v1/sessions/${s1.session_id}/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turn_id: 't2', text: 'after-late' }),
+    });
+    const sse2 = await httpRequest(brain.baseUrl, `/v1/sessions/${s1.session_id}/turns/t2/events`);
+    assert.equal(parseSseFrames(sse2.text).at(-1).event, 'turn.completed');
+
+    const turnStarts = fix.readMeta().filter((m) => m.event === 'turn_start');
+    assert.equal(turnStarts.length, 2);
+    assert.equal(turnStarts[0].thread_id, turnStarts[1].thread_id);
+
+    await brain.close();
+  }
+});
+
+test('fatal post-initialize bridge failure reaps alive child and cleans cwd without explicit provider close', async (t) => {
+  const activeModes = [
+    'malformed_on_turn',
+    'oversize_on_turn',
+    'stdout_end_on_turn',
+  ];
+  for (const mode of activeModes) {
+    const fix = createFixtureBinary(t, { mode, oversizeBytes: 2048 });
+    const bridgeEvents = [];
+    let spawnMeta = null;
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      limits: { maxLineBytes: 1024 },
+      supervisorLimits: { stopTimeoutMs: 100, killTimeoutMs: 200 },
+      onBridgeEvent: (ev) => bridgeEvents.push(ev),
+    });
+    t.after(() => {
+      if (spawnMeta && isPidAlive(spawnMeta.pid)) {
+        try {
+          process.kill(spawnMeta.pid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      if (spawnMeta?.cwd && fs.existsSync(spawnMeta.cwd)) {
+        fs.rmSync(spawnMeta.cwd, { recursive: true, force: true });
+      }
+    });
+
+    await assert.rejects(
+      () => provider.streamChat({
+        sessionId: 'sess_fatal_active',
+        turnId: 'turn_fatal_active',
+        currentText: 'trigger',
+        onDelta: () => {},
+      }),
+      (err) => err.code === 'provider_unavailable' && err.uncertain === true && err.cancellation_unknown === true,
+    );
+
+    spawnMeta = await fix.waitForMeta((m) => m.event === 'spawn', 1000);
+    assert.ok(spawnMeta);
+
+    // WITHOUT calling provider.close(), child must be reaped and owned cwd removed.
+    const reaped = await waitForCondition(
+      () => !isPidAlive(spawnMeta.pid) && !fs.existsSync(spawnMeta.cwd),
+      2000,
+    );
+    assert.ok(reaped, `${mode}: child was not reaped or cwd not cleaned without explicit close`);
+    assert.equal(bridgeEvents.some((e) => e.type === 'codex.transport_closed'), true);
+    assert.equal(bridgeEvents.some((e) => e.type === 'codex.supervisor_cleanup'), true);
+
+    // No auto-restart or replay.
+    await assert.rejects(
+      () => provider.streamChat({
+        sessionId: 'sess_fatal_active',
+        turnId: 'turn_after_fatal',
+        currentText: 'retry',
+        onDelta: () => {},
+      }),
+      (err) => err.code === 'provider_unavailable',
+    );
+    assert.equal(fix.readMeta().filter((m) => m.event === 'spawn').length, 1);
+  }
+
+  const idleModes = [
+    'malformed_idle_after_turn',
+    'oversize_idle_after_turn',
+    'stdout_end_idle_after_turn',
+  ];
+  for (const mode of idleModes) {
+    const fix = createFixtureBinary(t, { mode, oversizeBytes: 2048, idleFaultDelayMs: 30 });
+    const bridgeEvents = [];
+    let spawnMeta = null;
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      limits: { maxLineBytes: 1024 },
+      supervisorLimits: { stopTimeoutMs: 100, killTimeoutMs: 200 },
+      onBridgeEvent: (ev) => bridgeEvents.push(ev),
+    });
+    t.after(() => {
+      if (spawnMeta && isPidAlive(spawnMeta.pid)) {
+        try {
+          process.kill(spawnMeta.pid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      if (spawnMeta?.cwd && fs.existsSync(spawnMeta.cwd)) {
+        fs.rmSync(spawnMeta.cwd, { recursive: true, force: true });
+      }
+    });
+
+    // Turn 1 finishes cleanly so NO streamChat caller is active when fault fires.
+    const telemetry = await provider.streamChat({
+      sessionId: 'sess_fatal_idle',
+      turnId: 'turn_ok',
+      currentText: 'ok',
+      onDelta: () => {},
+    });
+    assert.equal(telemetry.outcome, 'completed');
+
+    spawnMeta = await fix.waitForMeta((m) => m.event === 'spawn', 1000);
+    assert.ok(spawnMeta);
+
+    const faultMeta = await fix.waitForMeta((m) => m.event === 'fatal_fault', 1000);
+    assert.ok(faultMeta);
+
+    // WITHOUT calling provider.close(), idle fatal closure must reap child and clean cwd.
+    const reaped = await waitForCondition(
+      () => bridgeEvents.some((e) => e.type === 'codex.supervisor_cleanup') &&
+        !isPidAlive(spawnMeta.pid) &&
+        !fs.existsSync(spawnMeta.cwd),
+      2000,
+    );
+    assert.ok(reaped, `${mode}: idle child was not reaped or cwd not cleaned without explicit close`);
+    assert.equal(bridgeEvents.some((e) => e.type === 'codex.transport_closed'), true);
+
+    await assert.rejects(
+      () => provider.streamChat({
+        sessionId: 'sess_fatal_idle',
+        turnId: 'turn_after_idle_fatal',
+        currentText: 'retry',
+        onDelta: () => {},
+      }),
+      (err) => err.code === 'provider_unavailable',
+    );
+    assert.equal(fix.readMeta().filter((m) => m.event === 'spawn').length, 1);
+  }
+});
+
+test('fatal closure during initialize, explicit close reentrancy, and cleanup errors surface without deadlock', async (t) => {
+  // Fatal malformed output during initialize reaps alive child without explicit close.
+  {
+    const fix = createFixtureBinary(t, { mode: 'malformed_on_init' });
+    let spawnMeta = null;
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      supervisorLimits: { stopTimeoutMs: 100, killTimeoutMs: 200 },
+    });
+    t.after(() => {
+      if (spawnMeta && isPidAlive(spawnMeta.pid)) {
+        try {
+          process.kill(spawnMeta.pid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      if (spawnMeta?.cwd && fs.existsSync(spawnMeta.cwd)) {
+        fs.rmSync(spawnMeta.cwd, { recursive: true, force: true });
+      }
+    });
+
+    await assert.rejects(
+      () => provider.streamChat({
+        sessionId: 'sess_init_fault',
+        turnId: 't_init_fault',
+        currentText: 'hi',
+        onDelta: () => {},
+      }),
+      (err) => err.code === 'provider_unavailable',
+    );
+    spawnMeta = await fix.waitForMeta((m) => m.event === 'spawn', 1000);
+    assert.ok(spawnMeta);
+    const reaped = await waitForCondition(
+      () => !isPidAlive(spawnMeta.pid) && !fs.existsSync(spawnMeta.cwd),
+      2000,
+    );
+    assert.ok(reaped);
+    assert.equal(fix.readMeta().filter((m) => m.event === 'spawn').length, 1);
+  }
+
+  // Explicit close reentrancy during initialize emits one cleanup and does not deadlock.
+  {
+    const fix = createFixtureBinary(t, { mode: 'hang_start' });
+    const bridgeEvents = [];
+    let spawnMeta = null;
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      supervisorLimits: { startupTimeoutMs: 5000, stopTimeoutMs: 100, killTimeoutMs: 200 },
+      onBridgeEvent: (ev) => bridgeEvents.push(ev),
+    });
+
+    const streamP = provider.streamChat({
+      sessionId: 'sess_close_init',
+      turnId: 't_close_init',
+      currentText: 'hi',
+      onDelta: () => {},
+    }).then(
+      () => ({ ok: true }),
+      (err) => ({ ok: false, err }),
+    );
+    spawnMeta = await fix.waitForMeta((m) => m.event === 'hang_start', 2000);
+    assert.ok(spawnMeta);
+    const spawnInfo = fix.readMeta().find((m) => m.event === 'spawn');
+    assert.ok(spawnInfo);
+
+    const [close1, close2, streamRes] = await Promise.all([
+      provider.close(),
+      provider.close(),
+      streamP,
+    ]);
+    assert.equal(close1.closed, true);
+    assert.equal(close1.exited, true);
+    assert.equal(close1.cwd_removed, true);
+    assert.equal(close2.closed, true);
+    assert.equal(streamRes.ok, false);
+    assert.equal(streamRes.err.code, 'provider_unavailable');
+    assert.equal(bridgeEvents.filter((e) => e.type === 'codex.supervisor_cleanup').length, 1);
+    assert.equal(isPidAlive(spawnInfo.pid), false);
+    assert.equal(fs.existsSync(spawnInfo.cwd), false);
+  }
+
+  // Idle fatal closure hitting providerCloseTimeoutMs surfaces cleanup error on event and explicit close().
+  {
+    const fix = createFixtureBinary(t, {
+      mode: 'malformed_idle_after_turn',
+      ignoreSigterm: true,
+      idleFaultDelayMs: 30,
+    });
+    const bridgeEvents = [];
+    let capturedChild = null;
+    let capturedCwd = null;
+    const provider = createCodexProvider({
+      binaryPath: fix.binaryPath,
+      policyVerifier: makeExactFixtureVerifier(fix),
+      limits: { providerCloseTimeoutMs: 40 },
+      supervisorLimits: { stopTimeoutMs: 400, killTimeoutMs: 400 },
+      onBridgeEvent: (ev) => bridgeEvents.push(ev),
+      spawnImpl(cmd, args, options) {
+        const child = spawn(cmd, args, options);
+        if (args[0] === 'app-server') {
+          capturedChild = child;
+          capturedCwd = options.cwd;
+        }
+        return child;
+      },
+    });
+    t.after(() => {
+      if (capturedChild && isPidAlive(capturedChild.pid)) {
+        try {
+          process.kill(capturedChild.pid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      if (capturedCwd && fs.existsSync(capturedCwd)) {
+        fs.rmSync(capturedCwd, { recursive: true, force: true });
+      }
+    });
+
+    await provider.streamChat({
+      sessionId: 'sess_cleanup_err',
+      turnId: 't_ok',
+      currentText: 'ok',
+      onDelta: () => {},
+    });
+
+    const cleanupErrEvent = await waitForCondition(
+      () => bridgeEvents.find((e) => e.type === 'codex.supervisor_cleanup_error'),
+      2000,
+    );
+    assert.ok(cleanupErrEvent);
+    assert.equal(cleanupErrEvent.data.reason, 'close_timeout');
+    assert.equal(cleanupErrEvent.data.timed_out, true);
+
+    await assert.rejects(
+      () => provider.close(),
+      (err) => err.code === 'provider_unavailable' && err.reason === 'close_timeout',
+    );
   }
 });

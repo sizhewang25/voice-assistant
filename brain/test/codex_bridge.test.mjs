@@ -1343,3 +1343,323 @@ test('output limit locks native thread until validated native terminal without d
     assert.equal(bridge.getSession('s_ol_exit').thread_uncertain, true);
   }
 });
+
+test('ordinary interrupt ACK failure and confirmation timeout reconcile on matching terminal variants', async () => {
+  const scenarios = [
+    { name: 'ack_error', expectedReason: 'interrupt_failed', expectedAcked: false },
+    { name: 'interrupt_timeout', expectedReason: 'interrupt_timeout', expectedAcked: false },
+    { name: 'terminal_timeout', expectedReason: 'terminal_timeout', expectedAcked: true },
+  ];
+  const terminalVariants = [
+    { nativeStatus: 'interrupted', withDelta: false, expectedStatus: 'cancelled', expectedOutcome: 'cancelled' },
+    { nativeStatus: 'completed', withDelta: true, expectedStatus: 'completed', expectedOutcome: 'completed' },
+    { nativeStatus: 'completed', withDelta: false, expectedStatus: 'error', expectedOutcome: 'empty_output' },
+    { nativeStatus: 'failed', withDelta: false, expectedStatus: 'error', expectedOutcome: null },
+  ];
+
+  for (const scenario of scenarios) {
+    for (const variant of terminalVariants) {
+      let turnNum = 0;
+      const threadId = `thr_${scenario.name}_${variant.nativeStatus}_${variant.withDelta ? 'd' : 'e'}`;
+      const { bridge, mock, events } = await setupReadyBridge({
+        limits: { interruptTimeoutMs: scenario.name === 'ack_error' ? 200 : 35 },
+        onWrite(frame, ctx) {
+          if (frame.method === 'thread/start') {
+            ctx.send({ id: frame.id, result: makeThreadResponse(threadId) });
+          } else if (frame.method === 'turn/start') {
+            turnNum += 1;
+            ctx.send({ id: frame.id, result: { turn: makeTurn(`nat_${turnNum}`, 'inProgress') } });
+          } else if (frame.method === 'turn/interrupt') {
+            if (scenario.name === 'ack_error') {
+              ctx.send({ id: frame.id, error: { code: -32603, message: 'synthetic interrupt error' } });
+            } else if (scenario.name === 'terminal_timeout') {
+              ctx.send({ id: frame.id, result: {} });
+            }
+            // For interrupt_timeout: intentionally drop ACK and terminal.
+          }
+        },
+      });
+
+      await bridge.startSession({ sessionId: 's_rec' });
+      const subA = await bridge.submitTurn({ sessionId: 's_rec', turnId: 'a', text: 'first' });
+
+      const cancelRes = await withDeadlineWait(
+        bridge.interruptTurn({ sessionId: 's_rec', turnId: 'a' }),
+        1000,
+      );
+      assert.equal(cancelRes.status, 'unknown');
+      assert.equal(cancelRes.cancelled, false);
+      assert.equal(cancelRes.acked, scenario.expectedAcked);
+      assert.equal(cancelRes.cancellation_unknown, true);
+
+      // Before matching authoritative terminal, session and global occupancy stay locked.
+      const lockedSess = bridge.getSession('s_rec');
+      assert.equal(lockedSess.active_turn_id, 'a');
+      assert.equal(lockedSess.thread_uncertain, true);
+      assert.equal(lockedSess.uncertainty_reason, scenario.expectedReason);
+      assert.deepEqual(bridge.hasActiveOrUncertainOccupancy(), {
+        occupied: true,
+        active_sessions: 1,
+        uncertain_sessions: 1,
+        pending_starts: 0,
+      });
+      assert.equal(bridge.releaseSession('s_rec').released, false);
+      assert.equal(bridge.pruneIdleSessions(1), 0);
+      await assert.rejects(
+        () => bridge.submitTurn({ sessionId: 's_rec', turnId: 'b_early', text: 'blocked' }),
+        (err) => err.code === 'turn_conflict' && err.statusCode === 409,
+      );
+
+      // Mismatched native turn ID must NOT clear cancel uncertainty.
+      mock.send({
+        method: 'turn/completed',
+        params: { threadId, turn: makeTurn('nat_wrong', variant.nativeStatus) },
+      });
+      assert.equal(bridge.getSession('s_rec').thread_uncertain, true);
+      assert.equal(bridge.getSession('s_rec').uncertainty_reason, scenario.expectedReason);
+
+      if (variant.withDelta) {
+        mock.send({
+          method: 'item/agentMessage/delta',
+          params: { threadId, turnId: 'nat_1', itemId: 'm1', delta: 'late-ok' },
+        });
+      }
+      mock.send({
+        method: 'turn/completed',
+        params: {
+          threadId,
+          turn: makeTurn(
+            'nat_1',
+            variant.nativeStatus,
+            variant.nativeStatus === 'failed' ? { codexErrorInfo: 'internalServerError' } : null,
+          ),
+        },
+      });
+      // Duplicate terminal after reconciliation must be suppressed.
+      mock.send({
+        method: 'turn/completed',
+        params: { threadId, turn: makeTurn('nat_1', variant.nativeStatus) },
+      });
+
+      const resA = await subA.completion;
+      assert.equal(resA.status, variant.expectedStatus);
+      if (variant.expectedOutcome !== null) {
+        assert.equal(resA.outcome, variant.expectedOutcome);
+      }
+      assert.equal(resA.uncertain, false);
+      assert.equal(resA.cancellation_unknown, false);
+
+      const clearedSess = bridge.getSession('s_rec');
+      assert.equal(clearedSess.active_turn_id, null);
+      assert.equal(clearedSess.thread_uncertain, false);
+      assert.equal(clearedSess.uncertainty_reason, null);
+      assert.deepEqual(bridge.hasActiveOrUncertainOccupancy(), {
+        occupied: false,
+        active_sessions: 0,
+        uncertain_sessions: 0,
+        pending_starts: 0,
+      });
+      assert.equal(events.filter((e) => e.type === 'codex.turn_reconciled').length, 1);
+
+      const afterCancelInfo = await bridge.interruptTurn({ sessionId: 's_rec', turnId: 'a' });
+      assert.equal(afterCancelInfo.already_terminal, true);
+      assert.equal(afterCancelInfo.uncertain, false);
+      assert.equal(afterCancelInfo.cancellation_unknown, false);
+
+      // Next turn dispatches cleanly on the same native thread after confirmation.
+      const subB = await bridge.submitTurn({ sessionId: 's_rec', turnId: 'b', text: 'second' });
+      assert.equal(mock.written.filter((f) => f.method === 'turn/start').length, 2);
+      mock.send({
+        method: 'item/agentMessage/delta',
+        params: { threadId, turnId: 'nat_2', itemId: 'm2', delta: 'next-ok' },
+      });
+      mock.send({
+        method: 'turn/completed',
+        params: { threadId, turn: makeTurn('nat_2', 'completed') },
+      });
+      const resB = await subB.completion;
+      assert.equal(resB.status, 'completed');
+      assert.equal(resB.assistant_text, 'next-ok');
+
+      bridge.dispose();
+    }
+  }
+});
+
+test('non-terminal, process-loss, unknown-submit, timeout, and cross-session locks are never cleared by late terminals', async () => {
+  // Invalid/non-terminal turn/completed after interrupt ACK failure stays locked.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_nc_invalid') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_nc_1', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_nc_inv' });
+    const sub = await bridge.submitTurn({ sessionId: 's_nc_inv', turnId: 'a', text: 'x' });
+    await bridge.interruptTurn({ sessionId: 's_nc_inv', turnId: 'a' });
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_nc_invalid', turn: makeTurn('nat_nc_1', 'inProgress') },
+    });
+    await sub.completion;
+    assert.equal(bridge.getSession('s_nc_inv').thread_uncertain, true);
+    assert.equal(bridge.getSession('s_nc_inv').uncertainty_reason, 'interrupt_failed');
+    await assert.rejects(
+      () => bridge.submitTurn({ sessionId: 's_nc_inv', turnId: 'b', text: 'y' }),
+      (err) => err.code === 'turn_conflict',
+    );
+    bridge.dispose();
+  }
+
+  // Non-terminal error notification (willRetry: false) does NOT clear cancel uncertainty.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_nc_err') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_nc_err', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_nc_err' });
+    const sub = await bridge.submitTurn({ sessionId: 's_nc_err', turnId: 'a', text: 'x' });
+    await bridge.interruptTurn({ sessionId: 's_nc_err', turnId: 'a' });
+    mock.send({
+      method: 'error',
+      params: {
+        threadId: 'thr_nc_err',
+        turnId: 'nat_nc_err',
+        willRetry: false,
+        error: { codexErrorInfo: 'internalServerError' },
+      },
+    });
+    await sub.completion;
+    assert.equal(bridge.getSession('s_nc_err').thread_uncertain, true);
+    assert.equal(bridge.getSession('s_nc_err').uncertainty_reason, 'interrupt_failed');
+    bridge.dispose();
+  }
+
+  // Process loss after interrupt ACK failure escalates lock and cannot be cleared.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_nc_exit') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_nc_exit', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_nc_exit' });
+    await bridge.submitTurn({ sessionId: 's_nc_exit', turnId: 'a', text: 'x' });
+    await bridge.interruptTurn({ sessionId: 's_nc_exit', turnId: 'a' });
+    mock.transport.emit('exit', 1, null);
+    const closedInfo = await bridge.whenClosed;
+    assert.equal(closedInfo.closed, true);
+    assert.equal(closedInfo.reason, 'process_exit');
+    assert.equal(bridge.getSession('s_nc_exit').thread_uncertain, true);
+    assert.equal(bridge.getSession('s_nc_exit').uncertainty_reason, 'process_exit');
+  }
+
+  // Turn idle timeout escalates ordinary cancel uncertainty to non-clearable timeout_idle.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { interruptTimeoutMs: 200, turnIdleTimeoutMs: 35, turnTimeoutMs: 500 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          ctx.send({ id: frame.id, result: makeThreadResponse('thr_nc_idle') });
+        } else if (frame.method === 'turn/start') {
+          ctx.send({ id: frame.id, result: { turn: makeTurn('nat_nc_idle', 'inProgress') } });
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's_nc_idle' });
+    const sub = await bridge.submitTurn({ sessionId: 's_nc_idle', turnId: 'a', text: 'x' });
+    await bridge.interruptTurn({ sessionId: 's_nc_idle', turnId: 'a' });
+    const res = await withDeadlineWait(sub.completion, 1000);
+    assert.equal(res.status, 'uncertain');
+    assert.equal(bridge.getSession('s_nc_idle').uncertainty_reason, 'timeout_idle');
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_nc_idle', turn: makeTurn('nat_nc_idle', 'interrupted') },
+    });
+    assert.equal(bridge.getSession('s_nc_idle').thread_uncertain, true);
+    assert.equal(bridge.getSession('s_nc_idle').uncertainty_reason, 'timeout_idle');
+    bridge.dispose();
+  }
+
+  // Cross-session isolation: clearing s1 cancel uncertainty never clears s2 unknown-submit lock.
+  {
+    const { bridge, mock } = await setupReadyBridge({
+      limits: { requestTimeoutMs: 35, interruptTimeoutMs: 200, turnIdleTimeoutMs: 500, turnTimeoutMs: 500 },
+      onWrite(frame, ctx) {
+        if (frame.method === 'thread/start') {
+          const id = mock.written.filter((f) => f.method === 'thread/start').length;
+          ctx.send({ id: frame.id, result: makeThreadResponse(`thr_iso_${id}`) });
+        } else if (frame.method === 'turn/start') {
+          if (frame.params.threadId === 'thr_iso_1') {
+            ctx.send({ id: frame.id, result: { turn: makeTurn('nat_iso_1', 'inProgress') } });
+          }
+          // thr_iso_2 intentionally drops turn/start ACK to trigger submit_timeout.
+        } else if (frame.method === 'turn/interrupt') {
+          ctx.send({ id: frame.id, error: { code: -32603, message: 'boom' } });
+        }
+      },
+    });
+    await bridge.startSession({ sessionId: 's1' });
+    await bridge.startSession({ sessionId: 's2' });
+    const sub1 = await bridge.submitTurn({ sessionId: 's1', turnId: 't1', text: 'cancel-me' });
+    await bridge.interruptTurn({ sessionId: 's1', turnId: 't1' });
+    const sub2 = await withDeadlineWait(
+      bridge.submitTurn({ sessionId: 's2', turnId: 't2', text: 'lost-submit' }),
+      1000,
+    );
+    assert.equal(sub2.turn.status, 'uncertain');
+    assert.equal(bridge.getSession('s2').uncertainty_reason, 'submit_timeout');
+
+    mock.send({
+      method: 'turn/completed',
+      params: { threadId: 'thr_iso_1', turn: makeTurn('nat_iso_1', 'interrupted') },
+    });
+    await sub1.completion;
+    assert.equal(bridge.getSession('s1').thread_uncertain, false);
+    assert.equal(bridge.getSession('s2').thread_uncertain, true);
+    assert.equal(bridge.getSession('s2').uncertainty_reason, 'submit_timeout');
+    assert.equal(bridge.hasActiveOrUncertainOccupancy().uncertain_sessions, 1);
+    assert.equal(bridge.releaseSession('s2').released, false);
+    bridge.dispose();
+  }
+
+  // whenClosed resolves once with fatal framing/stdout_end reasons.
+  for (const fault of [
+    { emit: (m) => m.sendRaw(Buffer.from('not-json\n', 'utf8')), expectedReason: 'malformed_json' },
+    { emit: (m) => m.sendRaw(Buffer.from(`${'x'.repeat(1024)}\n`, 'utf8')), expectedReason: 'oversize_frame' },
+    { emit: (m) => m.stdout.emit('end'), expectedReason: 'stdout_end' },
+  ]) {
+    const { bridge, mock } = await setupReadyBridge({ limits: { maxLineBytes: 512 } });
+    fault.emit(mock);
+    const info = await withDeadlineWait(bridge.whenClosed, 1000);
+    assert.equal(info.closed, true);
+    assert.equal(info.reason, fault.expectedReason);
+    assert.equal(bridge.closed, true);
+    bridge.dispose();
+    const infoAgain = await bridge.whenClosed;
+    assert.deepEqual(infoAgain, info);
+  }
+});
