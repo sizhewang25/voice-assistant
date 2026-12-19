@@ -16,11 +16,13 @@ import {
   buildTurnInterruptParams,
   buildTurnStartParams,
   classifyUnsupportedToolEvent,
+  isApprovalServerRequestMethod,
   normalizeJsonRpcError,
   normalizeRateLimitSnapshot,
   normalizeTurnError,
   validateInitializeResponse,
   validateThreadResponse,
+  validateThreadStartSettings,
   validateTurnPayload,
 } from './protocol.mjs';
 
@@ -117,6 +119,7 @@ function estimatePayloadBytes(value) {
 export function createCodexStdioBridge({
   transport,
   clientInfo = { name: 'voice-assistant-brain', version: '0.1.0' },
+  threadSettings = undefined,
   limits = {},
   onEvent = () => {},
   clock = () => Date.now(),
@@ -128,6 +131,9 @@ export function createCodexStdioBridge({
   if (typeof clock !== 'function') {
     throw new TypeError('clock must be a function.');
   }
+  const validatedThreadSettings = threadSettings === undefined
+    ? undefined
+    : validateThreadStartSettings(threadSettings);
 
   const effectiveLimits = Object.freeze({
     maxLineBytes: assertPositiveInt(
@@ -860,6 +866,18 @@ export function createCodexStdioBridge({
       writeFrame(denial.response);
     } catch {
       // Transport may already be closing.
+    }
+    const threadId = isPlainObject(frame.params) && typeof frame.params.threadId === 'string'
+      ? frame.params.threadId
+      : null;
+    const matchedSessionId = threadId ? threadToSession.get(threadId) : null;
+    const matchedSession = matchedSessionId ? sessions.get(matchedSessionId) ?? null : null;
+    const matchedTurnId = matchedSession ? matchedSession.activeTurnId : null;
+    if (isApprovalServerRequestMethod(denial.safeMethod)) {
+      emitRaw(matchedSession, matchedTurnId, 'codex.awaiting_approval', {
+        method: denial.safeMethod,
+        upstream_accepted: false,
+      });
     }
     emitRaw(null, null, 'codex.server_request_denied', {
       method: denial.safeMethod,
@@ -1701,7 +1719,7 @@ export function createCodexStdioBridge({
         'start',
         null,
         'thread/start',
-        buildThreadStartParams(),
+        buildThreadStartParams(validatedThreadSettings),
       );
     },
 

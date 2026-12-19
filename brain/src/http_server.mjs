@@ -357,11 +357,15 @@ export function createBrainServer({
           { allowEmpty: true },
         );
         assertAllowedKeys(body, EMPTY_BODY_KEYS);
-        const result = store.cancelTurn(sessionId, turnId);
-        writeJson(res, 200, {
+        const result = await store.cancelTurn(sessionId, turnId);
+        const bodyOut = {
           ...result.turn,
           cancelled: result.cancelled,
-        });
+        };
+        if (result.cancellation_unknown) {
+          bodyOut.cancellation_unknown = true;
+        }
+        writeJson(res, 200, bodyOut);
         return;
       }
 
@@ -492,6 +496,9 @@ export function createBrainServer({
     store,
     async close() {
       store.shutdown();
+      if (typeof provider.close === 'function') {
+        await provider.close();
+      }
       await new Promise((resolve) => {
         if (!server.listening) {
           resolve();

@@ -41,6 +41,27 @@ export const KNOWN_SERVER_REQUEST_METHODS = Object.freeze([
 
 const KNOWN_SERVER_REQUEST_METHOD_SET = new Set(KNOWN_SERVER_REQUEST_METHODS);
 
+const APPROVAL_SERVER_REQUEST_METHOD_SET = new Set([
+  'item/commandExecution/requestApproval',
+  'item/fileChange/requestApproval',
+  'item/tool/requestUserInput',
+  'mcpServer/elicitation/request',
+  'item/permissions/requestApproval',
+  'applyPatchApproval',
+  'execCommandApproval',
+]);
+
+export function isApprovalServerRequestMethod(method) {
+  return typeof method === 'string' && APPROVAL_SERVER_REQUEST_METHOD_SET.has(method);
+}
+
+const THREAD_START_SETTING_KEYS = new Set([
+  'cwd',
+  'sandbox',
+  'approvalPolicy',
+  'approvalsReviewer',
+]);
+
 const UNSUPPORTED_TOOL_ITEM_TYPES = Object.freeze(new Set([
   'commandExecution',
   'fileChange',
@@ -151,21 +172,26 @@ export function assertAllowedNotificationMethod(method) {
   }
 }
 
-export function assertOnlyAllowedKeys(obj, allowedKeys, label = 'input') {
+export function assertOnlyAllowedKeys(
+  obj,
+  allowedKeys,
+  label = 'input',
+  { errorCode = 'invalid_request', statusCode = 400 } = {},
+) {
   if (!isPlainObject(obj)) {
     throw new BrainError(
-      'invalid_request',
+      errorCode,
       `${label} must be a plain object.`,
-      400,
+      statusCode,
       false,
     );
   }
   for (const key of Object.keys(obj)) {
     if (!allowedKeys.has(key)) {
       throw new BrainError(
-        'invalid_request',
+        errorCode,
         `${label} contains an unsupported field.`,
-        400,
+        statusCode,
         false,
       );
     }
@@ -227,12 +253,77 @@ export function buildInitializeParams(clientInfo) {
 }
 
 /**
- * Reconstructs ThreadStartParams with no optional fields and no guessed
- * no-tools switches. Coordinator confirmed Mini stable 0.178.0 has no
- * required fields for ThreadStart.
+ * Validates trusted server-side thread/start settings (never from phone input).
+ * Allows strictly cwd (absolute POSIX path), sandbox "read-only",
+ * approvalPolicy "on-request", and approvalsReviewer "user".
  */
-export function buildThreadStartParams() {
-  return {};
+export function validateThreadStartSettings(settings) {
+  assertOnlyAllowedKeys(settings, THREAD_START_SETTING_KEYS, 'threadSettings', {
+    errorCode: 'invalid_config',
+    statusCode: 500,
+  });
+  if (
+    typeof settings.cwd !== 'string' ||
+    settings.cwd.length === 0 ||
+    settings.cwd.length > 1024 ||
+    !settings.cwd.startsWith('/') ||
+    CONTROL_CHAR_PATTERN.test(settings.cwd)
+  ) {
+    throw new BrainError(
+      'invalid_config',
+      'threadSettings.cwd must be an absolute POSIX path without control characters.',
+      500,
+      false,
+    );
+  }
+  if (settings.sandbox !== 'read-only') {
+    throw new BrainError(
+      'invalid_config',
+      'threadSettings.sandbox must be "read-only".',
+      500,
+      false,
+    );
+  }
+  if (settings.approvalPolicy !== 'on-request') {
+    throw new BrainError(
+      'invalid_config',
+      'threadSettings.approvalPolicy must be "on-request".',
+      500,
+      false,
+    );
+  }
+  if (settings.approvalsReviewer !== 'user') {
+    throw new BrainError(
+      'invalid_config',
+      'threadSettings.approvalsReviewer must be "user".',
+      500,
+      false,
+    );
+  }
+  return Object.freeze({
+    cwd: settings.cwd,
+    sandbox: 'read-only',
+    approvalPolicy: 'on-request',
+    approvalsReviewer: 'user',
+  });
+}
+
+/**
+ * Reconstructs ThreadStartParams.
+ * Returns {} when omitted (preserving offline bridge default), or strictly
+ * validated trusted operator thread settings when supplied at construction.
+ */
+export function buildThreadStartParams(threadSettings) {
+  if (threadSettings === undefined) {
+    return {};
+  }
+  const validated = validateThreadStartSettings(threadSettings);
+  return {
+    cwd: validated.cwd,
+    sandbox: validated.sandbox,
+    approvalPolicy: validated.approvalPolicy,
+    approvalsReviewer: validated.approvalsReviewer,
+  };
 }
 
 function validateOutboundId(value, label) {
