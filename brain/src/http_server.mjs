@@ -228,9 +228,15 @@ export function createBrainServer({
   provider,
   limits = DEFAULT_LIMITS,
   clock = () => Date.now(),
+  onLog = () => {},
 }) {
   const effectiveLimits = { ...DEFAULT_LIMITS, ...limits };
-  const store = new SessionStore({ provider, limits: effectiveLimits, clock });
+  const store = new SessionStore({
+    provider,
+    limits: effectiveLimits,
+    clock,
+    onLog,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -252,9 +258,16 @@ export function createBrainServer({
           provider_configured: Boolean(provider.configured),
           limits: {
             max_input_length: effectiveLimits.maxInputLength,
+            max_assistant_chars: effectiveLimits.maxAssistantChars,
+            max_context_messages: effectiveLimits.maxContextMessages,
+            max_context_chars: effectiveLimits.maxContextChars,
             max_history_messages: effectiveLimits.maxHistoryMessages,
             max_history_chars: effectiveLimits.maxHistoryChars,
             max_concurrent_turns: effectiveLimits.maxConcurrentTurns,
+            upstream_timeout_ms: effectiveLimits.upstreamTimeoutMs,
+            upstream_header_timeout_ms: effectiveLimits.upstreamHeaderTimeoutMs,
+            upstream_first_content_timeout_ms: effectiveLimits.upstreamFirstContentTimeoutMs,
+            upstream_idle_timeout_ms: effectiveLimits.upstreamIdleTimeoutMs,
             session_ttl_ms: effectiveLimits.sessionTtlMs,
             max_replay_events_per_turn: effectiveLimits.maxReplayEventsPerTurn,
             max_request_body_bytes: effectiveLimits.maxRequestBodyBytes,

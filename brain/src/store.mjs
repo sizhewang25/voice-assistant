@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 
 import { DEFAULT_LIMITS } from './config.mjs';
 import {
+  sanitizeTelemetry,
+  selectRequestContext,
+} from './diagnostics.mjs';
+import {
   BrainError,
   createUnconfiguredProviderError,
   toPublicError,
@@ -57,6 +61,7 @@ export class SessionStore {
     provider,
     limits = DEFAULT_LIMITS,
     clock = () => Date.now(),
+    onLog = () => {},
   }) {
     if (!provider || typeof provider.streamChat !== 'function') {
       throw new TypeError('SessionStore requires a provider with streamChat().');
@@ -64,6 +69,7 @@ export class SessionStore {
     this.provider = provider;
     this.limits = { ...DEFAULT_LIMITS, ...limits };
     this.clock = clock;
+    this.onLog = typeof onLog === 'function' ? onLog : () => {};
     this.sessions = new Map();
     this.activeTurnCount = 0;
     this.sweepTimer = setInterval(
@@ -82,12 +88,68 @@ export class SessionStore {
   _publicLimits() {
     return {
       max_input_length: this.limits.maxInputLength,
+      max_assistant_chars: this.limits.maxAssistantChars,
+      max_context_messages: this.limits.maxContextMessages,
+      max_context_chars: this.limits.maxContextChars,
       max_history_messages: this.limits.maxHistoryMessages,
       max_history_chars: this.limits.maxHistoryChars,
       max_concurrent_turns: this.limits.maxConcurrentTurns,
+      upstream_timeout_ms: this.limits.upstreamTimeoutMs,
+      upstream_header_timeout_ms: this.limits.upstreamHeaderTimeoutMs,
+      upstream_first_content_timeout_ms: this.limits.upstreamFirstContentTimeoutMs,
+      upstream_idle_timeout_ms: this.limits.upstreamIdleTimeoutMs,
       session_ttl_ms: this.limits.sessionTtlMs,
       max_replay_events_per_turn: this.limits.maxReplayEventsPerTurn,
     };
+  }
+
+  _logTerminalTurn(session, turn) {
+    try {
+      this.onLog(Object.freeze({
+        event: 'turn.terminal',
+        timestamp: turn.completedAt ?? this._isoNow(),
+        session_id: session.id,
+        turn_id: turn.id,
+        status: turn.status,
+        error_code: turn.error ? turn.error.code : null,
+        telemetry: turn.telemetry,
+      }));
+    } catch {
+      // Log sinks must never alter turn outcomes.
+    }
+  }
+
+  _finalizeTelemetry(turn, outcome) {
+    const base = turn.telemetry && typeof turn.telemetry === 'object'
+      ? turn.telemetry
+      : {};
+    const elapsedTotal = Math.max(0, this.clock() - turn.startedAtMs);
+    const baseTimings = base.timings_ms && typeof base.timings_ms === 'object'
+      ? base.timings_ms
+      : {};
+    const baseCounts = base.counts && typeof base.counts === 'object'
+      ? base.counts
+      : {};
+    const sanitized = sanitizeTelemetry({
+      ...base,
+      context: {
+        message_count: turn.contextMessageCount,
+        char_count: turn.contextCharCount,
+        truncated: turn.contextTruncated,
+        dropped_messages: turn.contextDroppedMessages,
+      },
+      timings_ms: {
+        ...baseTimings,
+        total: typeof baseTimings.total === 'number' ? baseTimings.total : elapsedTotal,
+      },
+      counts: {
+        ...baseCounts,
+        visible_chars: turn.assistantText.length,
+      },
+      outcome: outcome ?? base.outcome ?? 'internal_error',
+    });
+    turn.telemetry = sanitized;
+    return sanitized;
   }
 
   _acquireTurnSlot(turn) {
@@ -252,6 +314,11 @@ export class SessionStore {
       error: turn.error,
       history_truncated: session.historyTruncated,
       dropped_message_count: session.droppedMessageCount,
+      context_truncated: turn.contextTruncated,
+      context_dropped_messages: turn.contextDroppedMessages,
+      context_message_count: turn.contextMessageCount,
+      context_char_count: turn.contextCharCount,
+      telemetry: turn.telemetry,
       created_at: turn.createdAt,
       completed_at: turn.completedAt,
       stream_url: buildTurnEventsPath(session.id, turn.id),
@@ -435,9 +502,15 @@ export class SessionStore {
       );
     }
 
+    const context = selectRequestContext(session.messages, trimmed, {
+      maxContextMessages: this.limits.maxContextMessages,
+      maxContextChars: this.limits.maxContextChars,
+    });
+
     this._pruneTurns(session);
 
-    const createdAt = this._isoNow();
+    const startedAtMs = this.clock();
+    const createdAt = new Date(startedAtMs).toISOString();
     const turn = {
       id: turnId,
       status: 'running',
@@ -445,8 +518,14 @@ export class SessionStore {
       assistantText: '',
       committed: false,
       error: null,
+      startedAtMs,
       createdAt,
       completedAt: null,
+      contextTruncated: context.truncated,
+      contextDroppedMessages: context.droppedMessages,
+      contextMessageCount: context.messageCount,
+      contextCharCount: context.charCount,
+      telemetry: null,
       events: [],
       lastEventId: session.lastEventId,
       evictedThroughEventId: 0,
@@ -471,14 +550,7 @@ export class SessionStore {
       };
     }
 
-    const upstreamMessages = Object.freeze([
-      ...session.messages.map((msg) =>
-        Object.freeze({ role: msg.role, content: msg.text }),
-      ),
-      Object.freeze({ role: 'user', content: trimmed }),
-    ]);
-
-    void this._runTurn(session, turn, upstreamMessages);
+    void this._runTurn(session, turn, context);
 
     return {
       duplicate: false,
@@ -486,11 +558,20 @@ export class SessionStore {
     };
   }
 
-  async _runTurn(session, turn, upstreamMessages) {
+  async _runTurn(session, turn, context) {
     try {
       await this.provider.streamChat({
-        messages: upstreamMessages,
+        messages: context.messages,
+        contextMeta: {
+          messageCount: context.messageCount,
+          charCount: context.charCount,
+          truncated: context.truncated,
+          droppedMessages: context.droppedMessages,
+        },
         signal: turn.abortController.signal,
+        onTelemetry: (telemetry) => {
+          turn.telemetry = sanitizeTelemetry(telemetry);
+        },
         onDelta: (chunk) => {
           if (
             turn.status !== 'running' ||
@@ -501,14 +582,21 @@ export class SessionStore {
             return;
           }
           if (turn.assistantText.length + chunk.length > this.limits.maxAssistantChars) {
+            const remaining = this.limits.maxAssistantChars - turn.assistantText.length;
+            if (remaining > 0) {
+              const partialChunk = chunk.slice(0, remaining);
+              turn.assistantText += partialChunk;
+              session.lastAccessAt = this.clock();
+              this._emitEvent(session, turn, 'message.delta', { text: partialChunk });
+            }
             const limitErr = new BrainError(
-              'history_limit_exceeded',
+              'output_limit_exceeded',
               'Assistant response exceeded the configured server limit.',
               500,
               false,
             );
-            this._failTurnRecord(session, turn, limitErr);
             turn.abortController.abort(limitErr);
+            this._failTurnRecord(session, turn, limitErr);
             return;
           }
           turn.assistantText += chunk;
@@ -518,6 +606,20 @@ export class SessionStore {
       });
 
       if (turn.status !== 'running' || turn.abortController.signal.aborted) {
+        return;
+      }
+
+      if (turn.assistantText.length === 0) {
+        this._failTurnRecord(
+          session,
+          turn,
+          new BrainError(
+            'empty_output',
+            'Upstream model finished without producing visible output.',
+            502,
+            false,
+          ),
+        );
         return;
       }
 
@@ -535,9 +637,12 @@ export class SessionStore {
       session.activeTurnId = null;
       this._releaseTurnSlot(turn);
       session.lastAccessAt = this.clock();
+      const telemetry = this._finalizeTelemetry(turn, 'completed');
       this._emitEvent(session, turn, 'turn.completed', {
         length: turn.assistantText.length,
+        telemetry,
       });
+      this._logTerminalTurn(session, turn);
     } catch (error) {
       if (turn.status !== 'running') {
         return;
@@ -560,7 +665,33 @@ export class SessionStore {
     }
     this._releaseTurnSlot(turn);
     session.lastAccessAt = this.clock();
-    this._emitEvent(session, turn, 'turn.error', publicError);
+
+    let fallbackOutcome = 'internal_error';
+    if (publicError.code === 'auth_not_configured') {
+      fallbackOutcome = 'auth_not_configured';
+    } else if (publicError.code === 'output_limit_exceeded') {
+      fallbackOutcome = 'output_limit_exceeded';
+    } else if (publicError.code === 'empty_output') {
+      fallbackOutcome = 'empty_output';
+    } else if (publicError.code === 'provider_unavailable') {
+      fallbackOutcome = turn.telemetry?.outcome ?? 'upstream_error';
+    }
+
+    const telemetry = this._finalizeTelemetry(
+      turn,
+      turn.telemetry?.outcome && turn.telemetry.outcome !== 'internal_error'
+        ? turn.telemetry.outcome
+        : fallbackOutcome,
+    );
+    const eventData = {
+      ...publicError,
+      telemetry,
+    };
+    if (publicError.code === 'output_limit_exceeded') {
+      eventData.partial_length = turn.assistantText.length;
+    }
+    this._emitEvent(session, turn, 'turn.error', eventData);
+    this._logTerminalTurn(session, turn);
   }
 
   _cancelTurnRecord(session, turn, reason = 'client_cancelled') {
@@ -578,7 +709,12 @@ export class SessionStore {
     turn.abortController.abort(
       new BrainError('turn_cancelled', 'Turn was cancelled.', 499, false),
     );
-    this._emitEvent(session, turn, 'turn.cancelled', { reason });
+    const telemetry = this._finalizeTelemetry(turn, 'cancelled');
+    this._emitEvent(session, turn, 'turn.cancelled', {
+      reason,
+      telemetry,
+    });
+    this._logTerminalTurn(session, turn);
     return true;
   }
 

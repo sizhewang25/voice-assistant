@@ -48,9 +48,16 @@ Accepts empty body or `{}` (rejects unknown fields and oversized bodies). Return
   "provider_configured": false,
   "limits": {
     "max_input_length": 2000,
+    "max_assistant_chars": 16000,
+    "max_context_messages": 16,
+    "max_context_chars": 4000,
     "max_history_messages": 40,
     "max_history_chars": 16000,
     "max_concurrent_turns": 1,
+    "upstream_timeout_ms": 60000,
+    "upstream_header_timeout_ms": 10000,
+    "upstream_first_content_timeout_ms": 30000,
+    "upstream_idle_timeout_ms": 15000,
     "session_ttl_ms": 1800000,
     "max_replay_events_per_turn": 200
   }
@@ -106,9 +113,9 @@ Each SSE event carries a JSON envelope with `session_id`, `turn_id`, `event_id`,
 | --- | --- | --- |
 | `turn.started` | No | Turn accepted and started. |
 | `message.delta` | No | Incremental assistant text chunk (`data.text`). |
-| `turn.completed` | Yes | Turn completed successfully (`data.length`); immutable user+assistant messages committed to history. |
-| `turn.cancelled` | Yes | Turn cancelled (`data.reason`); assistant history not committed. |
-| `turn.error` | Yes | Turn failed (`data.code`, `data.message`, `data.retryable`); assistant history not committed. |
+| `turn.completed` | Yes | Turn completed successfully (`data.length`, `data.telemetry`); immutable user+assistant messages committed to history. |
+| `turn.cancelled` | Yes | Turn cancelled (`data.reason`, `data.telemetry`); assistant history not committed. |
+| `turn.error` | Yes | Turn failed (`data.code`, `data.message`, `data.retryable`, optional `data.partial_length`, `data.telemetry`); assistant history not committed. |
 
 Keepalives are emitted as SSE comment lines (`: keepalive\n\n`) so they do not consume `event_id` values or evict replay events.
 
@@ -119,7 +126,7 @@ Stream lifecycle:
 
 ### `GET /v1/sessions/{session_id}/turns/{turn_id}`
 
-Turn snapshot recovery endpoint returning `status`, `user_text`, `assistant_text`, `committed`, `first_available_event_id`, `last_event_id`, `evicted_through_event_id`, `replay_truncated`, `error`, and history truncation metadata.
+Turn snapshot recovery endpoint returning `status`, `user_text`, `assistant_text`, `committed`, `first_available_event_id`, `last_event_id`, `evicted_through_event_id`, `replay_truncated`, `error`, history truncation metadata (`history_truncated`, `dropped_message_count`), request context truncation metadata (`context_truncated`, `context_dropped_messages`, `context_message_count`, `context_char_count`), and sanitized per-turn `telemetry`.
 
 ### `POST /v1/sessions/{session_id}/turns/{turn_id}/cancel`
 
@@ -135,6 +142,39 @@ Client cancellation semantics (`mobile/`):
 - If the server returns `completed` or `error` first, the client reconciles honestly from the returned snapshot rather than reporting a false cancellation.
 - Cancelling before `createSession` finishes aborts locally without launching `submitTurn`. Cancelling while `submitTurn` is in flight waits for the submission attempt to settle and reconciles/cancels instead of firing a premature `404` race.
 
+## Upstream Generation Budgets and Telemetry
+
+Per-request Ollama `/api/chat` payload defaults (never mutates global model/NAS settings):
+
+- `think`: `false` (optional startup env `OLLAMA_THINK`, strictly `"true"` or `"false"`)
+- `options.num_predict`: `128` (optional startup env `OLLAMA_NUM_PREDICT`, integer `1..512`)
+- `options.num_ctx`: `4096` (optional startup env `OLLAMA_NUM_CTX`, integer `512..8192`)
+
+Request context bounding (including the current user input):
+
+- Only contiguous trailing complete `(user, assistant)` pairs precede the current user turn.
+- Capped at `maxContextMessages: 16` (at most 7 complete history pairs + current user = 15 messages) and `maxContextChars: 4000`.
+- Sets deterministic `context_truncated`, `context_dropped_messages`, `context_message_count`, and `context_char_count` metadata on turns and telemetry; never silently sends over-cap payloads (`history_limit_exceeded`).
+
+Output termination rules:
+
+- `done_reason: "length"` or hitting `maxAssistantChars` terminates with explicit `output_limit_exceeded` (`retryable: false`), preserves partial visible text (and `partial_length` in `turn.error`), does not commit history, and aborts the upstream socket.
+- `done: true` with zero visible `message.content` (even if `message.thinking` chunks arrived) terminates with explicit `empty_output` (`retryable: false`) and does not commit history.
+
+Sanitized per-turn `telemetry` (included in terminal SSE events, turn snapshots, and structured local JSON logs correlated by `session_id` and `turn_id` on both success and failure):
+
+- `requested`: `{ model, think, options: { num_predict, num_ctx } }`
+- `returned_model`: sanitized short model name or `null`
+- `context`: `{ message_count, char_count, truncated, dropped_messages }`
+- `timings_ms`: `{ headers, first_raw_chunk, first_visible, total }`
+- `counts`: `{ raw_bytes, thinking_chars, visible_chars, prompt_eval_count, eval_count }` (`thinking_chars` count only; thinking text is never stored, emitted, or logged)
+- `durations_ns`: `{ total, load, prompt_eval, eval }`
+- `done_reason`: sanitized string or `null`
+- `outcome`: bounded outcome tag (`completed`, `cancelled`, `output_limit_exceeded`, `empty_output`, `timeout_headers`, `timeout_first_visible`, `timeout_idle`, `timeout_total`, `upstream_error`, `auth_not_configured`, `internal_error`)
+- `socket`: `{ aborted, destroyed }`
+
+No prompt text, assistant text, thinking text, private URL, headers, or authentication details are emitted in logs or telemetry. No real 10-round acceptance claim is made for these budgets; prior serial Pixel rounds 1-8 worked and round 9 hit the 60s total deadline.
+
 ## Default Bounds (`brain/src/config.mjs`)
 
 | Limit | Default |
@@ -142,6 +182,8 @@ Client cancellation semantics (`mobile/`):
 | `maxRequestBodyBytes` | `16384` bytes (16 KiB; returns `413`) |
 | `maxInputLength` | `2000` characters (`500` default in Flutter composer) |
 | `maxAssistantChars` | `16000` characters |
+| `maxContextMessages` | `16` messages (including current input; last complete pairs) |
+| `maxContextChars` | `4000` characters (including current input) |
 | `maxHistoryMessages` | `40` messages (20 pairs, drop-oldest) |
 | `maxHistoryChars` | `16000` characters |
 | `maxSessions` | `100` (oldest-idle eviction; cancels evicted active turn) |
@@ -151,7 +193,9 @@ Client cancellation semantics (`mobile/`):
 | `maxReplayEventsPerTurn` | `200` events |
 | `maxListenersPerTurn` | `4` concurrent SSE listeners |
 | `upstreamTimeoutMs` | `60000` ms overall request deadline |
-| `upstreamIdleTimeoutMs` | `30000` ms stalled headers/body timeout |
+| `upstreamHeaderTimeoutMs` | `10000` ms response headers deadline |
+| `upstreamFirstContentTimeoutMs` | `30000` ms first visible `message.content` deadline (thinking/raw chunks do not reset it) |
+| `upstreamIdleTimeoutMs` | `15000` ms idle stream timeout |
 | `maxUpstreamLineBytes` | `65536` bytes per NDJSON line |
 | `serverHeadersTimeoutMs` | `15000` ms |
 | `serverRequestTimeoutMs` | `30000` ms |
@@ -171,7 +215,7 @@ Normalized error payload:
 }
 ```
 
-Codes: `auth_not_configured`, `invalid_config`, `invalid_request`, `session_not_found`, `turn_not_found`, `turn_conflict`, `history_limit_exceeded`, `replay_window_expired`, `rate_limited`, `provider_unavailable`, `method_not_allowed`, `not_found`, `internal_error`.
+Codes: `auth_not_configured`, `invalid_config`, `invalid_request`, `session_not_found`, `turn_not_found`, `turn_conflict`, `history_limit_exceeded`, `output_limit_exceeded`, `empty_output`, `replay_window_expired`, `rate_limited`, `provider_unavailable`, `method_not_allowed`, `not_found`, `internal_error`.
 
 Client-only transport codes in `mobile/`: `backend_unavailable`, `invalid_stream`, `invalid_response`, `cancellation_unknown`.
 

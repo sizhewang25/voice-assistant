@@ -4,6 +4,14 @@ export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 8080;
 export const MAX_CONCURRENT_TURNS_CEILING = 4;
 
+export const DEFAULT_UPSTREAM_THINK = false;
+export const DEFAULT_UPSTREAM_NUM_PREDICT = 128;
+export const MIN_UPSTREAM_NUM_PREDICT = 1;
+export const MAX_UPSTREAM_NUM_PREDICT = 512;
+export const DEFAULT_UPSTREAM_NUM_CTX = 4096;
+export const MIN_UPSTREAM_NUM_CTX = 512;
+export const MAX_UPSTREAM_NUM_CTX = 8192;
+
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 
@@ -11,6 +19,8 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxRequestBodyBytes: 16 * 1024,
   maxInputLength: 2000,
   maxAssistantChars: 16000,
+  maxContextMessages: 16,
+  maxContextChars: 4000,
   maxHistoryMessages: 40,
   maxHistoryChars: 16000,
   maxSessions: 100,
@@ -20,7 +30,9 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxReplayEventsPerTurn: 200,
   maxListenersPerTurn: 4,
   upstreamTimeoutMs: 60 * 1000,
-  upstreamIdleTimeoutMs: 30 * 1000,
+  upstreamHeaderTimeoutMs: 10 * 1000,
+  upstreamFirstContentTimeoutMs: 30 * 1000,
+  upstreamIdleTimeoutMs: 15 * 1000,
   maxUpstreamLineBytes: 64 * 1024,
   serverHeadersTimeoutMs: 15 * 1000,
   serverRequestTimeoutMs: 30 * 1000,
@@ -132,6 +144,54 @@ export function validateModelName(rawModel) {
   return trimmed;
 }
 
+export function validateThinkFlag(value, label = 'OLLAMA_THINK') {
+  if (typeof value !== 'boolean') {
+    throw new BrainError(
+      'invalid_config',
+      `${label} must be a boolean.`,
+      500,
+      false,
+    );
+  }
+  return value;
+}
+
+export function validateBoundedInteger(value, min, max, label) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new BrainError(
+      'invalid_config',
+      `${label} must be an integer between ${min} and ${max}.`,
+      500,
+      false,
+    );
+  }
+  return value;
+}
+
+function parseStrictBoolean(rawValue, fallback, label) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    return fallback;
+  }
+  const text = String(rawValue).trim();
+  if (text === 'true') {
+    return true;
+  }
+  if (text === 'false') {
+    return false;
+  }
+  throw new BrainError(
+    'invalid_config',
+    `${label} must be "true" or "false".`,
+    500,
+    false,
+  );
+}
+
 function parseIntInRange(rawValue, fallback, min, max, label) {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
     return fallback;
@@ -146,15 +206,7 @@ function parseIntInRange(rawValue, fallback, min, max, label) {
     );
   }
   const parsed = Number.parseInt(text, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
-    throw new BrainError(
-      'invalid_config',
-      `${label} must be an integer between ${min} and ${max}.`,
-      500,
-      false,
-    );
-  }
-  return parsed;
+  return validateBoundedInteger(parsed, min, max, label);
 }
 
 /**
@@ -189,6 +241,26 @@ export function loadConfig(env = process.env) {
     'MAX_CONCURRENT_TURNS',
   );
 
+  const ollamaThink = parseStrictBoolean(
+    env.OLLAMA_THINK,
+    DEFAULT_UPSTREAM_THINK,
+    'OLLAMA_THINK',
+  );
+  const ollamaNumPredict = parseIntInRange(
+    env.OLLAMA_NUM_PREDICT,
+    DEFAULT_UPSTREAM_NUM_PREDICT,
+    MIN_UPSTREAM_NUM_PREDICT,
+    MAX_UPSTREAM_NUM_PREDICT,
+    'OLLAMA_NUM_PREDICT',
+  );
+  const ollamaNumCtx = parseIntInRange(
+    env.OLLAMA_NUM_CTX,
+    DEFAULT_UPSTREAM_NUM_CTX,
+    MIN_UPSTREAM_NUM_CTX,
+    MAX_UPSTREAM_NUM_CTX,
+    'OLLAMA_NUM_CTX',
+  );
+
   const ollamaBaseUrl = rawBaseUrl ? parseProviderBaseUrl(rawBaseUrl) : null;
   const ollamaModel = rawModel ? validateModelName(rawModel) : null;
   const providerConfigured = Boolean(ollamaBaseUrl && ollamaModel);
@@ -198,6 +270,9 @@ export function loadConfig(env = process.env) {
     port,
     ollamaBaseUrl,
     ollamaModel,
+    ollamaThink,
+    ollamaNumPredict,
+    ollamaNumCtx,
     providerConfigured,
     limits: Object.freeze({
       ...DEFAULT_LIMITS,

@@ -1,6 +1,6 @@
 # voice-assistant
 
-> **Status: BRR-80 minimal Node 20 brain server (`brain/`) and Flutter real text transport (`mobile/`) implemented. No further live inference is permitted pending a separate topology decision, and no real Pixel acceptance test has been run yet.**
+> **Status: BRR-80 minimal Node 20 brain server (`brain/`) and Flutter real text transport (`mobile/`) implemented with per-request upstream generation budgets (`think: false`, `num_predict: 128`, `num_ctx: 4096`), bounded context (`16` messages / `4000` chars), separate upstream deadlines (`60s` total / `10s` headers / `30s` first visible / `15s` idle), and sanitized diagnostics. No real 10-round acceptance claim is made (prior serial Pixel rounds 1-8 worked; round 9 hit the 60s total deadline), and no live calls were made for this update.**
 > Without explicit `OLLAMA_BASE_URL` and `OLLAMA_MODEL` environment variables on `brain/`, requests fail visibly with `auth_not_configured`. The server defaults to global `maxConcurrentTurns: 1` (no queue, retryable `429 rate_limited` when busy). No desktop/CLI chat tools, provider credentials in the app, or voice features exist.
 
 ## Overview

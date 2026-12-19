@@ -19,15 +19,25 @@ function main() {
     ? createOllamaProvider({
       baseUrl: config.ollamaBaseUrl,
       model: config.ollamaModel,
+      think: config.ollamaThink,
+      numPredict: config.ollamaNumPredict,
+      numCtx: config.ollamaNumCtx,
       timeoutMs: config.limits.upstreamTimeoutMs,
+      headerTimeoutMs: config.limits.upstreamHeaderTimeoutMs,
+      firstContentTimeoutMs: config.limits.upstreamFirstContentTimeoutMs,
       idleTimeoutMs: config.limits.upstreamIdleTimeoutMs,
       maxLineBytes: config.limits.maxUpstreamLineBytes,
+      maxContextMessages: config.limits.maxContextMessages,
+      maxContextChars: config.limits.maxContextChars,
     })
     : createUnconfiguredProvider();
 
   const brain = createBrainServer({
     provider,
     limits: config.limits,
+    onLog: (entry) => {
+      process.stdout.write(`${JSON.stringify(entry)}\n`);
+    },
   });
 
   brain.server.on('error', () => {
